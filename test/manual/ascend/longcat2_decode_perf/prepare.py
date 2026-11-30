@@ -1,0 +1,145 @@
+"""Prepare a reduced-expert checkpoint and exact-token decode benchmark inputs."""
+
+import argparse
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def keep_tensor(name, experts):
+    if re.search(r"(?:^|\.)mtp(?:\.|$)", name):
+        return False
+    expert = re.search(r"\.mlp\.experts\.(\d+)\.", name)
+    return not expert or int(expert[1]) < experts
+
+
+def model(args):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    source = args.source.resolve()
+    cfg = json.loads((source / "config.json").read_text())
+    layers = cfg.get("num_hidden_layers") or cfg.get("num_layers")
+    if layers != 38:
+        raise ValueError(f"Expected full 38 blocks, got {layers}")
+    old_experts = cfg["n_routed_experts"]
+    topk = args.topk if args.topk is not None else cfg["moe_topk"]
+    if not 8 <= args.experts <= old_experts or args.experts % 8:
+        raise ValueError("Experts must be a multiple of 8, between 8 and original count")
+    if not 1 <= topk <= args.experts:
+        raise ValueError("Require 1 <= topk <= experts")
+    if cfg.get("quantization_config", {}).get("quant_method") != "fp8":
+        raise ValueError("This preparation expects the full FP8 checkpoint")
+    index = json.loads((source / "model.safetensors.index.json").read_text())
+    actual_layers = {
+        int(match[1])
+        for key in index["weight_map"]
+        if (match := re.search(r"model\.layers\.(\d+)\.", key))
+    }
+    if actual_layers != set(range(38)):
+        raise ValueError(f"Checkpoint must contain all 38 blocks, got {sorted(actual_layers)}")
+    dest = args.dest.resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    retained = {}
+    total = 0
+    for filename in sorted(set(index["weight_map"].values())):
+        with safe_open(source / filename, framework="pt", device="cpu") as shard:
+            keys = list(shard.keys())
+            selected = [k for k in keys if keep_tensor(k, args.experts)]
+            if not selected:
+                continue
+            router_keys = [k for k in selected if ".mlp.router." in k]
+            rewrite = len(selected) != len(keys) or bool(router_keys)
+            tensors = {}
+            for key in selected:
+                if key in router_keys:
+                    t = shard.get_tensor(key)
+                    expected = old_experts + cfg.get("zero_expert_num", 0)
+                    if t.shape[0] != expected:
+                        raise ValueError(f"Unexpected router shape {key}: {t.shape}")
+                    tensors[key] = t[: args.experts].contiguous()
+                    size = tensors[key].numel() * tensors[key].element_size()
+                else:
+                    sl = shard.get_slice(key)
+                    dtype = sl.get_dtype()
+                    sizes = {"F8_E4M3": 1, "F8_E5M2": 1, "BF16": 2,
+                             "F16": 2, "F32": 4, "I64": 8, "I32": 4}
+                    if dtype not in sizes:
+                        raise ValueError(f"Unhandled dtype {dtype} in {key}")
+                    size = math.prod(sl.get_shape()) * sizes[dtype]
+                    if rewrite:
+                        tensors[key] = shard.get_tensor(key)
+                total += size
+                retained[key] = filename
+            target = dest / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if rewrite:
+                save_file(tensors, target, metadata={"format": "pt"})
+            else:
+                target.symlink_to(source / filename)
+            print(json.dumps({"file": filename, "retained": len(selected),
+                              "original": len(keys), "action": "write" if rewrite else "symlink"}), flush=True)
+    for filename in source.iterdir():
+        if filename.is_file() and filename.suffix in {".json", ".py", ".model", ".txt", ".jinja"}:
+            if filename.name not in {"config.json", "model.safetensors.index.json"}:
+                (dest / filename.name).symlink_to(filename)
+    cfg.update(num_layers=38, num_hidden_layers=38, n_routed_experts=args.experts,
+               moe_topk=topk, zero_expert_num=0, zero_expert_type=None)
+    write_json(dest / "config.json", cfg)
+    write_json(dest / "model.safetensors.index.json",
+               {"metadata": {"total_size": total}, "weight_map": retained})
+    write_json(dest / "PERF_PREPARATION.json", {"source": str(source), "blocks": 38,
+               "experts_before": old_experts, "experts_after": args.experts,
+               "moe_topk": topk, "zero_expert_num": 0,
+               "retained_tensor_bytes": total, "mtp_weights_retained": False})
+    print(f"Prepared {dest}, retained tensor bytes={total}")
+
+
+def dataset(args):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    text = ("This document is a synthetic inference benchmark. "
+            "Read the context and continue with a detailed explanation.\n")
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if not ids:
+        raise ValueError("Tokenizer produced no tokens")
+    prompt = (ids * ((65536 + len(ids) - 1) // len(ids)))[:65536]
+    digest = hashlib.sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest()
+    args.out.mkdir(parents=True, exist_ok=False)
+    write_json(args.out / "prefix.json", prompt)
+    with (args.out / "requests.jsonl").open("w") as f:
+        for rank in range(8):
+            for slot in range(4):
+                req = {"rid": f"d64k-dp{rank}-slot{slot}", "input_ids": prompt,
+                       "routed_dp_rank": rank, "stream": True,
+                       "sampling_params": {"temperature": 0.0, "max_new_tokens": 1024,
+                                           "ignore_eos": True}}
+                f.write(json.dumps(req, separators=(",", ":")) + "\n")
+    write_json(args.out / "manifest.json", {"input_tokens": 65536, "output_tokens": 1024,
+               "requests": 32, "dp": 8, "requests_per_dp": 4,
+               "prefix_sha256": digest, "tokenizer": str(args.tokenizer),
+               "all_input_ids_identical": True})
+    print(json.dumps({"directory": str(args.out), "prefix_sha256": digest,
+                      "input_tokens": len(prompt), "requests": 32}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    m = sub.add_parser("model")
+    m.add_argument("--source", required=True, type=Path)
+    m.add_argument("--dest", required=True, type=Path)
+    m.add_argument("--experts", type=int, default=16)
+    m.add_argument("--topk", type=int)
+    d = sub.add_parser("dataset")
+    d.add_argument("--tokenizer", required=True)
+    d.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    model(args) if args.action == "model" else dataset(args)
