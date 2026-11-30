@@ -66,35 +66,21 @@ manifest.json 保存长度、DP 分配和 SHA256。该数据为合成性能输�
 SGLANG_SOURCE_ROOT 指向当前验证过的框架 checkout，工具 checkout 只提供脚本。
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
 export SGLANG_SOURCE_ROOT=/mnt/share/hanwlax/workspace/sglang
-export PYTHONPATH="$SGLANG_SOURCE_ROOT/python"
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export HCCL_OP_EXPANSION_MODE=AI_CPU
-export SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1
-export SGLANG_SET_CPU_AFFINITY=1
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export TORCH_NPU_DEVICE_CAPABILITY=8.0
-export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=0
-export SGLANG_NPU_USE_MLAPO=0
-export ASCEND_USE_FIA=1
-
-python3 -m sglang.launch_server \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-perf-e12-tp8 \
-  --tokenizer-path /mnt/share/weight/LongCat-2.0-FP8 \
-  --quantization fp8 --trust-remote-code \
-  --served-model-name LongCat-2.0-perf \
-  --device npu --attention-backend ascend --dtype bfloat16 --kv-cache-dtype bf16 \
-  --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 \
-  --enable-dp-lm-head \
-  --page-size 128 --mem-fraction-static 0.92 \
-  --context-length 69632 --max-total-tokens 98304 \
-  --max-running-requests 32 --chunked-prefill-size 8192 \
-  --cuda-graph-bs-decode 1 2 4 --stream-interval 1 \
-  --decode-log-interval 40 --watchdog-timeout 9000 \
-  --host 0.0.0.0 --port 10086 2>&1 | tee serve_d64k.log
+bash "$T/run_perf.sh" --check-only
+bash "$T/run_perf.sh"
 ```
+
+run_perf.sh 加载 CANN/ATB 环境，再把框架路径前置到现有 PYTHONPATH。
+CANN 的 set_env.sh 提供 pyACL 等 Python 包路径，必须保留。旧版文档直接赋值
+PYTHONPATH 会导致服务 worker 找不到 acl，原生 LongCat 导入失败后回退到
+Transformers，继而报 config.num_layers 缺失。该错误可通过更新启动脚本修复，
+现有裁剪权重无需重建，也无需改 architectures。
+
+--check-only 与正式起服使用相同环境，检查 acl、实际加载的配置和原生模型选择。
+应看到 ACL_IMPORT_OK、SGLANG_SOURCE、LOADED_CONFIG 和 NATIVE_MODEL_OK。
+正式启动也会先执行检查，通过后才启动服务。可用 CANN_ENV、ATB_ENV、MODEL_PATH、
+TOKENIZER_PATH、HTTP_PORT、LOG_FILE 覆盖默认路径和端口。
 
 省略的服务参数采用默认值 EP1、moe_a2a_backend=none、moe_runner_backend=auto。
 max_running_requests=32 在每个 attention DP worker 上分为 4。

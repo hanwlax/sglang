@@ -149,6 +149,39 @@ def dataset(args):
                       "input_tokens": len(prompt), "requests": 32}))
 
 
+def check(args):
+    """Verify vendor imports and native model selection without loading weights."""
+    import importlib
+    import inspect
+    from types import SimpleNamespace
+
+    import acl
+    import sglang
+    from sglang.srt.configs.model_config import ModelImpl
+    from sglang.srt.hf_transformers import get_config
+    from sglang.srt.model_loader.utils import get_model_architecture
+    from sglang.srt.models.registry import ModelRegistry
+
+    print("ACL_IMPORT_OK", acl.__file__, flush=True)
+    print("SGLANG_SOURCE", sglang.__file__, flush=True)
+    config = get_config(str(args.dest.resolve()), trust_remote_code=True)
+    print("LOADED_CONFIG", json.dumps({
+        "class": type(config).__module__, "architectures": config.architectures,
+        "model_type": config.model_type,
+        "num_hidden_layers": getattr(config, "num_hidden_layers", None),
+        "n_routed_experts": getattr(config, "n_routed_experts", None),
+    }), flush=True)
+    # Show the actual exception if registry discovery swallowed a model import.
+    importlib.import_module("sglang.srt.models.longcat_flash")
+    if not ModelRegistry.is_arch_supported("LongcatFlashForCausalLM"):
+        raise RuntimeError("Native LongCat is not registered; check disabled architectures and import logs")
+    model_class, arch = get_model_architecture(SimpleNamespace(
+        hf_config=config, quantization="fp8", model_impl=ModelImpl.SGLANG))
+    if arch != "LongcatFlashForCausalLM" or model_class.__module__ != "sglang.srt.models.longcat_flash":
+        raise RuntimeError(f"Unexpected model selection: {arch}, {model_class.__module__}")
+    print("NATIVE_MODEL_OK", inspect.getfile(model_class), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -161,5 +194,7 @@ if __name__ == "__main__":
     d = sub.add_parser("dataset")
     d.add_argument("--tokenizer", required=True)
     d.add_argument("--out", required=True, type=Path)
+    c = sub.add_parser("check")
+    c.add_argument("--dest", required=True, type=Path)
     args = parser.parse_args()
-    model(args) if args.action == "model" else dataset(args)
+    {"model": model, "dataset": dataset, "check": check}[args.action](args)
