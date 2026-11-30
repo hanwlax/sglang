@@ -1,15 +1,18 @@
 # LongCat-2.0 单机 64K / 1K Decode 性能准备
 
 此方案保留 38 个 block，每个 block 的两段 Attention 和两段 dense MLP。
-默认从每层保留前 96 个 routed experts，moe_topk 沿用原值 12。
-原配置若为 768 routed / 128 identity，则裁为 96 routed / 16 identity，
+默认从每层保留前 12 个 routed experts，moe_topk 沿用原值 12。
+原配置若为 768 routed / 128 identity，则裁为 12 routed / 2 identity，
 保持候选专家的数量比例，并保留 zero_expert_type。router 中的 routed 行和
 identity 行分别保留对应的原始行。
 Attention、Indexer、量化、RoPE、OE 和 dense MLP 的尺寸沿用原配置。
 裁剪后权重用于性能实验，输出没有原模型的精度含义。
 
-TP8 / attention DP8 / EP8 对应 attention TP1、MoE TP1，每卡一组完整 Attention，
+TP8 / attention DP8 / EP1 对应 attention TP1、MoE TP8，每卡一组完整 Attention，
 每个 DP 同时四条请求，全机 32 条。dense MLP 仍沿用框架的 TP 路径。
+每张卡持有 12 个 routed experts 的 TP 分片。2048 的专家中间维度切分后为 256，
+满足 block-FP8 的 128 对齐。专家数量只需能被 EP 整除，EP1 时无需为 8 的倍数。
+MoE 使用 standard dispatcher 和原生 NPU block-FP8 grouped GEMM。
 裁剪目的是减少常驻权重以适配单机，保留完整网络深度、top-k 和专家 MLP 尺寸。
 相同候选比例不能保证相同的实际 identity 激活数。缩小专家池还会改变 router
 计算量、grouped GEMM 分组、负载分布和权重缓存复用。因此此配置是近似性能实验，
@@ -43,8 +46,8 @@ MTP 权重在此 NEXTN-off 配置中删除。
 ```bash
 python3 "$T/prepare.py" model \
   --source /mnt/share/weight/LongCat-2.0-FP8 \
-  --dest /mnt/share/weight/LongCat-2.0-FP8-perf-e96 \
-  --experts 96
+  --dest /mnt/share/weight/LongCat-2.0-FP8-perf-e12-tp8 \
+  --experts 12 --ep-size 1
 
 python3 "$T/prepare.py" dataset \
   --tokenizer /mnt/share/weight/LongCat-2.0-FP8 \
@@ -69,9 +72,6 @@ export SGLANG_SOURCE_ROOT=/mnt/share/hanwlax/workspace/sglang
 export PYTHONPATH="$SGLANG_SOURCE_ROOT/python"
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export HCCL_OP_EXPANSION_MODE=AI_CPU
-export MOE_ENABLE_TOPK_NEG_ONE=1
-export DEEPEP_HYBRID_DEPLOYMENT=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
 export SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1
 export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
@@ -81,14 +81,14 @@ export SGLANG_NPU_USE_MLAPO=0
 export ASCEND_USE_FIA=1
 
 python3 -m sglang.launch_server \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-perf-e96 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-perf-e12-tp8 \
   --tokenizer-path /mnt/share/weight/LongCat-2.0-FP8 \
   --quantization fp8 --trust-remote-code \
   --served-model-name LongCat-2.0-perf \
   --device npu --attention-backend ascend --dtype bfloat16 --kv-cache-dtype bf16 \
-  --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 --ep-size 8 \
+  --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 --ep-size 1 \
   --enable-dp-lm-head \
-  --moe-a2a-backend deepep --deepep-mode auto --deepep-dispatcher-output-dtype bf16 \
+  --moe-a2a-backend none --moe-runner-backend auto \
   --page-size 128 --mem-fraction-static 0.92 \
   --context-length 69632 --max-total-tokens 98304 \
   --max-running-requests 32 --chunked-prefill-size 8192 \
@@ -115,7 +115,7 @@ python3 "$T/run.py" --data d64k_o1k_b32 --out "$out"
 cat "$out/summary.json"
 ```
 
-run.py 保存服务和模型信息，检查 TP8/DP8/EP8、32 请求上限、NEXTN 关闭、radix 开启。
+run.py 保存服务和模型信息，检查 TP8/DP8/EP1、MoE A2A=none、32 请求上限、NEXTN 关闭、radix 开启。
 它先分别定向预热八个 DP，再逐 DP 探测缓存，最后同时发起 32 条请求。
 每题 SSE、warmup.json、probes.json、results.jsonl 和 summary.json 落盘。
 进程失败返回非零，已完成请求结果仍保留。
@@ -135,3 +135,6 @@ summary 同时报告请求均值、最慢请求均值和全部请求是否低于
 本地使用微型 safetensors 检查专家过滤、router 切片、38 层配置和 Attention 保留。
 使用模拟原生 SSE 服务检查八个 DP 的预热/探测、32 条请求分配和缓存校验。
 绿区完整权重裁剪、起服、显存容量和 6ms 目标均需实机验证。
+
+若另测 EP8/DeepEP 配置，可用 prepare.py model --experts 96 --ep-size 8，
+并在 run.py 中传 --ep-size 8，服务侧对应设置 EP8 和 DeepEP。

@@ -33,8 +33,12 @@ def model(args):
     topk = args.topk if args.topk is not None else cfg["moe_topk"]
     if topk != cfg["moe_topk"]:
         raise ValueError("Performance preparation must preserve the original moe_topk")
-    if not 8 <= args.experts <= old_experts or args.experts % 8:
-        raise ValueError("Experts must be a multiple of 8, between 8 and original count")
+    if not 8 <= args.experts <= old_experts or args.experts % args.ep_size:
+        raise ValueError("Experts must be >= TP8 and divisible by the selected EP size")
+    intermediate = cfg.get("expert_ffn_hidden_size", 2048)
+    moe_tp = 8 // args.ep_size
+    if intermediate % moe_tp or (intermediate // moe_tp) % 128:
+        raise ValueError(f"Expert intermediate={intermediate}, MoE TP={moe_tp}: block-128 misalignment")
     if not 1 <= topk <= args.experts:
         raise ValueError("Require 1 <= topk <= experts")
     scaled_zero = old_zero_experts * args.experts
@@ -99,7 +103,7 @@ def model(args):
         if filename.is_file() and filename.suffix in {".json", ".py", ".model", ".txt", ".jinja"}:
             if filename.name not in {"config.json", "model.safetensors.index.json"}:
                 (dest / filename.name).symlink_to(filename)
-    cfg.update(num_layers=38, num_hidden_layers=38, n_routed_experts=args.experts,
+    cfg.update(num_layers=38, num_hidden_layers=38, ep_size=args.ep_size, n_routed_experts=args.experts,
                moe_topk=topk, zero_expert_num=zero_experts)
     write_json(dest / "config.json", cfg)
     write_json(dest / "model.safetensors.index.json",
@@ -108,6 +112,8 @@ def model(args):
                "experts_before": old_experts, "experts_after": args.experts,
                "moe_topk": topk, "zero_experts_before": old_zero_experts,
                "zero_experts_after": zero_experts,
+               "tp_size": 8, "ep_size": args.ep_size, "moe_tp_size": moe_tp,
+               "expert_intermediate_per_partition": intermediate // moe_tp,
                "original_compute_equivalence_verified": False,
                "limitation": "Router pool, realized identity choices, expert grouping and weight reuse change",
                "retained_tensor_bytes": total, "mtp_weights_retained": False})
@@ -149,7 +155,8 @@ if __name__ == "__main__":
     m = sub.add_parser("model")
     m.add_argument("--source", required=True, type=Path)
     m.add_argument("--dest", required=True, type=Path)
-    m.add_argument("--experts", type=int, default=96)
+    m.add_argument("--experts", type=int, default=12)
+    m.add_argument("--ep-size", type=int, choices=[1, 2, 4, 8], default=1)
     m.add_argument("--topk", type=int)
     d = sub.add_parser("dataset")
     d.add_argument("--tokenizer", required=True)

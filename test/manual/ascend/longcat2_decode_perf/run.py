@@ -76,13 +76,15 @@ async def main(args):
                 (args.out / (endpoint + ".json")).write_text(text)
                 if endpoint == "get_server_info":
                     config = json.loads(text).get("server_args", {})
-                    expected = {"tp_size": 8, "attn_dp_size": 8, "ep_size": 8,
+                    expected = {"tp_size": 8, "attn_dp_size": 8, "ep_size": args.ep_size,
                                 "max_running_requests": 32}
                     for key, value in expected.items():
                         if config.get(key) != value:
                             raise ValueError(f"Server {key}={config.get(key)}, require {value}")
                     if config.get("speculative_algorithm") or config.get("disable_radix_cache"):
                         raise ValueError("This single-token-step benchmark requires NEXTN off and radix on")
+                    if args.ep_size == 1 and config.get("moe_a2a_backend") not in (None, "none"):
+                        raise ValueError("EP1 run requires --moe-a2a-backend none")
 
         async def send(body, tag):
             return await request(session, args.url, body, args.out / (tag + ".sse"))
@@ -151,4 +153,5 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:10086")
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--page-size", type=int, default=128)
+    parser.add_argument("--ep-size", type=int, choices=[1, 2, 4, 8], default=1)
     asyncio.run(main(parser.parse_args()))
