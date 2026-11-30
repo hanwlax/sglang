@@ -131,6 +131,7 @@ cat "$out/summary.json"
 ```
 
 run.py 保存服务和模型信息，检查 TP8/DP8/EP1、MoE A2A=none、32 请求上限、NEXTN 关闭、radix 开启。
+配置解析兼容当前 /get_server_info 的顶层字段及旧适配器的 server_args 嵌套字段。
 它先分别定向预热八个 DP，再逐 DP 探测缓存，最后同时发起 32 条请求。
 每题 SSE、warmup.json、probes.json、results.jsonl 和 summary.json 落盘。
 进程失败返回非零，已完成请求结果仍保留。

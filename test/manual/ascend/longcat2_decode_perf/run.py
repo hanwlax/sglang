@@ -12,6 +12,26 @@ from pathlib import Path
 import aiohttp
 
 
+def validate_server_config(info, ep_size):
+    if not isinstance(info, dict):
+        raise ValueError("Expected an object from /get_server_info")
+    # Python's endpoint exposes resolved fields at the top level. Some older
+    # adapters wrap the same fields in server_args.
+    config = info if "tp_size" in info else info.get("server_args")
+    if not isinstance(config, dict):
+        raise ValueError(f"No server configuration found; response keys={sorted(info)}")
+    expected = {"tp_size": 8, "attn_dp_size": 8, "ep_size": ep_size,
+                "max_running_requests": 32}
+    for key, value in expected.items():
+        if config.get(key) != value:
+            raise ValueError(f"Server {key}={config.get(key)}, require {value}")
+    if config.get("speculative_algorithm") or config.get("disable_radix_cache"):
+        raise ValueError("This single-token-step benchmark requires NEXTN off and radix on")
+    if ep_size == 1 and config.get("moe_a2a_backend") not in (None, "none"):
+        raise ValueError("EP1 run requires --moe-a2a-backend none")
+    return config
+
+
 async def request(session, url, body, record):
     begin = time.perf_counter()
     first = last = None
@@ -75,16 +95,7 @@ async def main(args):
                 text = await resp.text()
                 (args.out / (endpoint + ".json")).write_text(text)
                 if endpoint == "get_server_info":
-                    config = json.loads(text).get("server_args", {})
-                    expected = {"tp_size": 8, "attn_dp_size": 8, "ep_size": args.ep_size,
-                                "max_running_requests": 32}
-                    for key, value in expected.items():
-                        if config.get(key) != value:
-                            raise ValueError(f"Server {key}={config.get(key)}, require {value}")
-                    if config.get("speculative_algorithm") or config.get("disable_radix_cache"):
-                        raise ValueError("This single-token-step benchmark requires NEXTN off and radix on")
-                    if args.ep_size == 1 and config.get("moe_a2a_backend") not in (None, "none"):
-                        raise ValueError("EP1 run requires --moe-a2a-backend none")
+                    validate_server_config(json.loads(text), args.ep_size)
 
         async def send(body, tag):
             return await request(session, args.url, body, args.out / (tag + ".sse"))
