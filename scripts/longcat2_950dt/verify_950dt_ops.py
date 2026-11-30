@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Single-card Ascend 950DT precision verification for LongCat-2.0 operators.
 
-Covers the four highest-risk operator paths on Ascend 950DT:
+Covers the highest-risk operator paths on Ascend 950DT:
   1. indexer : torch.ops.npu.mlp_lightning_indexer (long KV, B=1/2/4, q_len=1/4,
                init=16/local=1024, shrink->grow workspace reuse, async burst)
   2. oe      : torch.ops.npu.compute_n_gram_ids & update_oe_token_table
                (in-place buffer reuse race stress + max_context_len=262144)
   3. sfa     : torch_npu.npu_sparse_flash_attention (PA_BSND, page_size=128,
-               long KV up to 65537, q_len=1/4)
+               -1 padded short KV + long KV up to 131072, q_len=1/4/16)
   4. fp8     : native G-B block-FP8 linear & grouped matmul (LongCat-2.0 shapes,
                empty/unbalanced experts, repeatability)
+  5. extra   : zero_experts_compute_identity_triton (K=12, D=8192, mask=-1),
+               fused_split_qk_norm (1536/512/64), npu_transpose_batchmatmul,
+               and DeepseekScalingRotaryEmbedding (deepseek_yarn up to 262k)
 
 Use --cpu-selftest on a CPU host to verify all reference calculations.
 """
@@ -41,9 +44,29 @@ LONGCAT_EOS_ID = 2
 LONGCAT_MAX_CONTEXT_LEN = 262144
 
 LONGCAT_SFA_LOCAL_HEADS = 4  # 64 heads / attn_tp_size=16 (TP32, DP2)
+LONGCAT_Q_LORA_RANK = 1536
 LONGCAT_KV_LORA_RANK = 512
+LONGCAT_QK_NOPE_DIM = 128
 LONGCAT_QK_ROPE_DIM = 64
+LONGCAT_V_HEAD_DIM = 128
 LONGCAT_SFA_SCALE = (128 + 64) ** -0.5
+
+LONGCAT_HIDDEN_SIZE = 8192
+LONGCAT_NUM_ROUTED_EXPERTS = 768
+LONGCAT_ZERO_EXPERT_NUM = 128
+LONGCAT_MOE_TOPK = 12
+LONGCAT_ROUTED_SCALING_FACTOR = 9.0
+LONGCAT_RMS_NORM_EPS = 1e-5
+LONGCAT_ROPE_THETA = 1000000.0
+LONGCAT_ROPE_SCALING = {
+    "rope_type": "deepseek_yarn",
+    "factor": 120,
+    "original_max_position_embeddings": 8192,
+    "beta_fast": 32,
+    "beta_slow": 1,
+    "mscale": 1,
+    "mscale_all_dim": 1,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +278,47 @@ def ref_sparse_flash_attention(
             out[row] = probs @ kn[sel]
         q_off += ql
     return out
+
+
+def ref_zero_experts_identity(
+    expert_indices: torch.Tensor,
+    expert_scales: torch.Tensor,
+    hidden_states: torch.Tensor,
+    num_experts: int,
+    identity_mask_value: int = -1,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU reference matching zero_experts_compute_identity_triton."""
+    idx = expert_indices.clone()
+    scales = expert_scales.clone()
+    mask = idx >= num_experts
+    zero_scales_sum = torch.where(mask, scales, torch.zeros_like(scales)).sum(dim=-1, keepdim=True)
+    zero_result = (hidden_states.float() * zero_scales_sum.float()).to(hidden_states.dtype)
+
+    out_scales = torch.where(mask, torch.zeros_like(scales), scales)
+    identity_fill = torch.full_like(idx, identity_mask_value)
+    all_zero = (~mask).sum(dim=-1) == 0
+    if all_zero.any():
+        identity_fill[all_zero, 0] = 0
+    out_idx = torch.where(mask, identity_fill, idx)
+    return zero_result, out_idx, out_scales
+
+
+def ref_split_qk_norm(
+    fused_qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    kv_weight: torch.Tensor,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_dim: int,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU FP32 reference for split + RMSNorm on Q/K latents."""
+    q_raw, k_raw, k_pe_raw = fused_qkv.split([q_lora_rank, kv_lora_rank, qk_rope_dim], dim=-1)
+    q_f = q_raw.float()
+    q_norm = q_f * torch.rsqrt(q_f.pow(2).mean(dim=-1, keepdim=True) + eps) * q_weight.float()
+    k_f = k_raw.float()
+    k_norm = k_f * torch.rsqrt(k_f.pow(2).mean(dim=-1, keepdim=True) + eps) * kv_weight.float()
+    return q_norm, k_norm.unsqueeze(1), k_pe_raw.unsqueeze(1).float()
 
 
 def compare_tensors(actual: torch.Tensor, expected: torch.Tensor) -> Dict[str, float]:
@@ -611,7 +675,7 @@ def run_sfa_suite(device: torch.device) -> bool:
     ok = True
     gen = torch.Generator(device="cpu").manual_seed(20261132)
 
-    max_kv = 65537
+    max_kv = 131072
     max_pages = math.ceil(max_kv / LONGCAT_PAGE_SIZE) + 8
     k_nope_cpu = (torch.randn((max_pages, LONGCAT_PAGE_SIZE, 1, LONGCAT_KV_LORA_RANK), generator=gen) * 0.25).to(
         torch.bfloat16
@@ -623,9 +687,11 @@ def run_sfa_suite(device: torch.device) -> bool:
     k_pe_d = k_pe_cpu.to(device)
 
     cases = [
+        ("sfa_prefill_b1_512_pad", [16], [512]),
         ("sfa_decode_b1_4097", [1], [4097]),
         ("sfa_verify_b2_4098_16385", [4, 4], [4098, 16385]),
         ("sfa_verify_b1_65537", [4], [65537]),
+        ("sfa_decode_b1_131072", [1], [131072]),
     ]
 
     for name, q_lens, kv_lens in cases:
@@ -642,25 +708,32 @@ def run_sfa_suite(device: torch.device) -> bool:
             npg = math.ceil(k / LONGCAT_PAGE_SIZE)
             bt_cpu[b, :npg] = torch.randperm(max_pages, generator=gen, dtype=torch.int32)[:npg]
 
-        # Build realistic LongCat sparse indices: init 16 + local 1024 + 1008 random middle tokens.
+        # Build realistic LongCat sparse indices:
+        # - visible <= topk: all visible positions shuffled + -1 padding
+        # - visible > topk : init 16 + local 1024 + 1008 random middle tokens, shuffled
         sparse_idx_cpu = torch.full((total_q, 1, LONGCAT_INDEX_TOPK), -1, dtype=torch.int32)
         row = 0
         for ql, kvl in zip(q_lens, kv_lens):
             for qi in range(ql):
                 visible = kvl - ql + qi + 1
-                init_part = torch.arange(0, LONGCAT_INDEX_INIT, dtype=torch.int32)
-                local_start = visible - LONGCAT_INDEX_LOCAL
-                local_part = torch.arange(local_start, visible, dtype=torch.int32)
-                mid_pool = torch.arange(LONGCAT_INDEX_INIT, local_start, dtype=torch.int32)
-                need_mid = LONGCAT_INDEX_TOPK - LONGCAT_INDEX_INIT - LONGCAT_INDEX_LOCAL
-                perm = torch.randperm(mid_pool.numel(), generator=gen)[:need_mid]
-                sel = torch.cat([init_part, mid_pool[perm], local_part])
-                # Shuffle order (LSA indexer returns score-sorted, not position-sorted).
-                sel = sel[torch.randperm(sel.numel(), generator=gen)]
-                sparse_idx_cpu[row, 0] = sel
+                if visible <= LONGCAT_INDEX_TOPK:
+                    sel = torch.arange(0, visible, dtype=torch.int32)
+                    sel = sel[torch.randperm(sel.numel(), generator=gen)]
+                    sparse_idx_cpu[row, 0, :visible] = sel
+                else:
+                    init_part = torch.arange(0, LONGCAT_INDEX_INIT, dtype=torch.int32)
+                    local_start = visible - LONGCAT_INDEX_LOCAL
+                    local_part = torch.arange(local_start, visible, dtype=torch.int32)
+                    mid_pool = torch.arange(LONGCAT_INDEX_INIT, local_start, dtype=torch.int32)
+                    need_mid = LONGCAT_INDEX_TOPK - LONGCAT_INDEX_INIT - LONGCAT_INDEX_LOCAL
+                    perm = torch.randperm(mid_pool.numel(), generator=gen)[:need_mid]
+                    sel = torch.cat([init_part, mid_pool[perm], local_part])
+                    # Shuffle order (LSA indexer returns score-sorted, not position-sorted).
+                    sel = sel[torch.randperm(sel.numel(), generator=gen)]
+                    sparse_idx_cpu[row, 0] = sel
                 row += 1
 
-        cu_q = torch.tensor(q_lens, dtype=torch.int32).cumsum(0)
+        cu_q = torch.tensor(q_lens, dtype=torch.int32).cumsum(0, dtype=torch.int32)
         kv_t = torch.tensor(kv_lens, dtype=torch.int32)
 
         ref_out = ref_sparse_flash_attention(
@@ -674,8 +747,8 @@ def run_sfa_suite(device: torch.device) -> bool:
             key_rope=k_pe_d,
             sparse_indices=sparse_idx_cpu.to(device),
             scale_value=LONGCAT_SFA_SCALE,
-            actual_seq_lengths_query=cu_q.to(device),
-            actual_seq_lengths_kv=kv_t.to(device),
+            actual_seq_lengths_query=cu_q.to(device=device, dtype=torch.int32),
+            actual_seq_lengths_kv=kv_t.to(device=device, dtype=torch.int32),
             block_table=bt_cpu.to(device),
             sparse_block_size=1,
             layout_query="TND",
@@ -799,6 +872,318 @@ def run_fp8_suite(device: torch.device) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Suite 5: Remaining LongCat-2.0 single-card NPU ops
+#   5A: zero_experts_compute_identity_triton (K=12, D=8192, mask=-1)
+#   5B: fused_split_qk_norm (1536/512/64 vs CPU FP32 & unfused npu_rms_norm)
+#   5C: torch_npu.npu_transpose_batchmatmul (q_nope@w_kc, attn_out@w_vc)
+#   5D: DeepseekScalingRotaryEmbedding (deepseek_yarn, npu_interleave_rope)
+# ---------------------------------------------------------------------------
+
+
+class _SimpleRMSNormHolder:
+    def __init__(self, weight: torch.Tensor, eps: float) -> None:
+        self.weight = weight
+        self.variance_epsilon = eps
+
+
+def _interleaved_to_half(x: torch.Tensor) -> torch.Tensor:
+    return torch.cat([x[..., 0::2], x[..., 1::2]], dim=-1)
+
+
+def _half_to_interleaved(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.stack([x[..., :half], x[..., half:]], dim=-1).reshape_as(x)
+
+
+def run_extra_suite(device: torch.device, repeats: int) -> bool:
+    import torch_npu
+    from sgl_kernel_npu.moe.zero_experts_compute_identity import (
+        zero_experts_compute_identity_triton,
+    )
+    from sgl_kernel_npu.norm.fused_split_qk_norm import fused_split_qk_norm
+    from sglang.srt.layers.rotary_embedding.rope_variant import (
+        DeepseekScalingRotaryEmbedding,
+    )
+
+    print("\n" + "=" * 72)
+    print("[SUITE 5] Extra LongCat-2.0 ops (zero_experts, fused_split_qk_norm, bmm_T, YaRN RoPE)")
+    print("=" * 72)
+    ok = True
+    gen = torch.Generator(device="cpu").manual_seed(20261134)
+
+    # 5A. zero_experts_compute_identity_triton
+    total_experts = LONGCAT_NUM_ROUTED_EXPERTS + LONGCAT_ZERO_EXPERT_NUM
+
+    def _make_zero_expert_case(num_tokens: int, mode: str = "mixed") -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = (torch.randn((num_tokens, LONGCAT_HIDDEN_SIZE), generator=gen) * 0.5).to(torch.bfloat16)
+        logits = torch.randn((num_tokens, LONGCAT_MOE_TOPK), generator=gen)
+        scales = (F.softmax(logits, dim=-1) * LONGCAT_ROUTED_SCALING_FACTOR).float()
+        if mode == "all_routed":
+            idx = torch.randint(0, LONGCAT_NUM_ROUTED_EXPERTS, (num_tokens, LONGCAT_MOE_TOPK), generator=gen, dtype=torch.int32)
+        elif mode == "all_zero":
+            idx = torch.randint(
+                LONGCAT_NUM_ROUTED_EXPERTS, total_experts, (num_tokens, LONGCAT_MOE_TOPK), generator=gen, dtype=torch.int32
+            )
+        else:
+            idx = torch.randint(0, total_experts, (num_tokens, LONGCAT_MOE_TOPK), generator=gen, dtype=torch.int32)
+            # Bias ~35% slots to zero experts and guarantee corner rows when num_tokens >= 4.
+            zero_pick = torch.rand((num_tokens, LONGCAT_MOE_TOPK), generator=gen) < 0.35
+            z_ids = torch.randint(
+                LONGCAT_NUM_ROUTED_EXPERTS, total_experts, (num_tokens, LONGCAT_MOE_TOPK), generator=gen, dtype=torch.int32
+            )
+            r_ids = torch.randint(
+                0, LONGCAT_NUM_ROUTED_EXPERTS, (num_tokens, LONGCAT_MOE_TOPK), generator=gen, dtype=torch.int32
+            )
+            idx = torch.where(zero_pick, z_ids, r_ids)
+            if num_tokens >= 4:
+                idx[0] = r_ids[0]  # all routed
+                idx[1] = z_ids[1]  # all 12 zero experts -> must set idx[1,0]=0, rest=-1
+                idx[2] = r_ids[2]
+                idx[2, -1] = z_ids[2, -1]  # single zero expert in last slot
+        return h, idx, scales
+
+    for tag_name, s_tok, mode in [
+        ("zero_exp_s1_all_routed", 1, "all_routed"),
+        ("zero_exp_s1_mixed", 1, "mixed"),
+        ("zero_exp_s1_all_zero", 1, "all_zero"),
+        ("zero_exp_s4_mixed", 4, "mixed"),
+        ("zero_exp_s8_mixed", 8, "mixed"),
+        ("zero_exp_s64_mixed", 64, "mixed"),
+        ("zero_exp_s512_mixed", 512, "mixed"),
+    ]:
+        h_cpu, idx_cpu, sc_cpu = _make_zero_expert_case(s_tok, mode)
+        ref_zero, ref_idx, ref_sc = ref_zero_experts_identity(
+            idx_cpu, sc_cpu, h_cpu, LONGCAT_NUM_ROUTED_EXPERTS, identity_mask_value=-1
+        )
+        h_d = h_cpu.to(device)
+        idx_d = idx_cpu.to(device)
+        sc_d = sc_cpu.to(device)
+        out_d = zero_experts_compute_identity_triton(
+            expert_indices=idx_d,
+            expert_scales=sc_d,
+            num_experts=LONGCAT_NUM_ROUTED_EXPERTS,
+            zero_expert_type="identity",
+            hidden_states=h_d,
+            identity_mask_value=-1,
+        )
+        torch.npu.synchronize()
+        stats = compare_tensors(out_d, ref_zero)
+        idx_exact = torch.equal(idx_d.cpu(), ref_idx)
+        sc_max_err = float((sc_d.cpu() - ref_sc).abs().max())
+        zero_ok = (
+            stats["nan"] == 0
+            and stats["inf"] == 0
+            and (stats["max_abs"] == 0.0 if float(ref_zero.abs().max()) == 0.0 else stats["rel_l2"] < 0.015)
+        )
+        passed = zero_ok and idx_exact and sc_max_err < 1e-6
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] {tag_name} (K={LONGCAT_MOE_TOPK}, D={LONGCAT_HIDDEN_SIZE}): "
+            f"rel_l2={stats['rel_l2']:.6f} max_abs={stats['max_abs']:.6f} "
+            f"idx_exact={idx_exact} sc_err={sc_max_err:.2e}"
+        )
+        if not idx_exact:
+            bad = (idx_d.cpu() != ref_idx).nonzero()[0].tolist()
+            print(
+                f"      first idx mismatch at {bad}: got={int(idx_d.cpu()[bad[0], bad[1]])} "
+                f"expected={int(ref_idx[bad[0], bad[1]])}"
+            )
+        ok &= passed
+
+    # Async burst stress for zero_experts_compute_identity_triton
+    burst_ok = 0
+    burst_h, burst_idx, burst_sc = _make_zero_expert_case(8, "mixed")
+    ref_bz, ref_bi, ref_bs = ref_zero_experts_identity(
+        burst_idx, burst_sc, burst_h, LONGCAT_NUM_ROUTED_EXPERTS, identity_mask_value=-1
+    )
+    h_bd = burst_h.to(device)
+    idx_list, sc_list, out_list = [], [], []
+    for _ in range(repeats):
+        id_t = burst_idx.to(device)
+        sc_t = burst_sc.to(device)
+        o_t = zero_experts_compute_identity_triton(
+            expert_indices=id_t,
+            expert_scales=sc_t,
+            num_experts=LONGCAT_NUM_ROUTED_EXPERTS,
+            zero_expert_type="identity",
+            hidden_states=h_bd,
+            identity_mask_value=-1,
+        )
+        idx_list.append(id_t)
+        sc_list.append(sc_t)
+        out_list.append(o_t)
+    torch.npu.synchronize()
+    for id_t, sc_t, o_t in zip(idx_list, sc_list, out_list):
+        st = compare_tensors(o_t, ref_bz)
+        if (
+            st["nan"] == 0
+            and st["inf"] == 0
+            and st["rel_l2"] < 0.015
+            and torch.equal(id_t.cpu(), ref_bi)
+            and float((sc_t.cpu() - ref_bs).abs().max()) < 1e-6
+        ):
+            burst_ok += 1
+    passed = burst_ok == repeats
+    print(f"  [{'PASS' if passed else 'FAIL'}] zero_exp_async_burst s=8 ({burst_ok}/{repeats} passed)")
+    ok &= passed
+
+    # 5B. fused_split_qk_norm vs CPU FP32 ref and unfused npu_rms_norm
+    qw_cpu = (1.0 + 0.3 * torch.randn((LONGCAT_Q_LORA_RANK,), generator=gen)).to(torch.bfloat16)
+    kvw_cpu = (1.0 + 0.3 * torch.randn((LONGCAT_KV_LORA_RANK,), generator=gen)).to(torch.bfloat16)
+    q_norm_holder = _SimpleRMSNormHolder(qw_cpu.to(device), LONGCAT_RMS_NORM_EPS)
+    kv_norm_holder = _SimpleRMSNormHolder(kvw_cpu.to(device), LONGCAT_RMS_NORM_EPS)
+    total_qkv = LONGCAT_Q_LORA_RANK + LONGCAT_KV_LORA_RANK + LONGCAT_QK_ROPE_DIM
+
+    for t_tok, scale in [(1, 1.0), (4, 1.0), (8, 20.0), (64, 1.0), (512, 20.0)]:
+        x_cpu = (torch.randn((t_tok, total_qkv), generator=gen) * scale).to(torch.bfloat16)
+        ref_q, ref_kn, ref_kp = ref_split_qk_norm(
+            x_cpu, qw_cpu, kvw_cpu, LONGCAT_Q_LORA_RANK, LONGCAT_KV_LORA_RANK, LONGCAT_QK_ROPE_DIM, LONGCAT_RMS_NORM_EPS
+        )
+        x_d = x_cpu.to(device)
+        got_q, got_kn, got_kp = fused_split_qk_norm(
+            x_d,
+            q_norm_holder,
+            kv_norm_holder,
+            LONGCAT_Q_LORA_RANK,
+            LONGCAT_KV_LORA_RANK,
+            LONGCAT_QK_ROPE_DIM,
+            eps=LONGCAT_RMS_NORM_EPS,
+        )
+        # Unfused NPU RMSNorm path
+        q_raw_d, lat_d = x_d.split([LONGCAT_Q_LORA_RANK, LONGCAT_KV_LORA_RANK + LONGCAT_QK_ROPE_DIM], dim=-1)
+        unf_q = torch_npu.npu_rms_norm(q_raw_d.contiguous(), q_norm_holder.weight, LONGCAT_RMS_NORM_EPS)[0]
+        unf_kn = torch_npu.npu_rms_norm(
+            lat_d[..., :LONGCAT_KV_LORA_RANK].contiguous(), kv_norm_holder.weight, LONGCAT_RMS_NORM_EPS
+        )[0].unsqueeze(1)
+        unf_kp = lat_d[..., LONGCAT_KV_LORA_RANK:].unsqueeze(1)
+        torch.npu.synchronize()
+
+        st_q = compare_tensors(got_q, ref_q)
+        st_kn = compare_tensors(got_kn, ref_kn)
+        st_kp = compare_tensors(got_kp, ref_kp)
+        vs_unf_q = compare_tensors(got_q, unf_q)
+        vs_unf_kn = compare_tensors(got_kn, unf_kn)
+        kp_exact = torch.equal(got_kp.cpu(), unf_kp.cpu())
+        passed = (
+            st_q["nan"] == 0
+            and st_q["inf"] == 0
+            and st_kn["nan"] == 0
+            and st_kn["inf"] == 0
+            and st_kp["nan"] == 0
+            and st_kp["inf"] == 0
+            and st_q["rel_l2"] < 0.015
+            and st_kn["rel_l2"] < 0.015
+            and kp_exact
+        )
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] fused_split_qk_norm T={t_tok} scale={scale}: "
+            f"q_rel={st_q['rel_l2']:.6f} (vs_unf={vs_unf_q['rel_l2']:.6f}) "
+            f"kn_rel={st_kn['rel_l2']:.6f} (vs_unf={vs_unf_kn['rel_l2']:.6f}) kp_exact={kp_exact}"
+        )
+        ok &= passed
+
+    # 5C. torch_npu.npu_transpose_batchmatmul (MLA q_nope@w_kc and attn_out@w_vc)
+    w_kc_cpu = (torch.randn((LONGCAT_SFA_LOCAL_HEADS, LONGCAT_QK_NOPE_DIM, LONGCAT_KV_LORA_RANK), generator=gen) * 0.1).to(
+        torch.bfloat16
+    )
+    w_vc_cpu = (torch.randn((LONGCAT_SFA_LOCAL_HEADS, LONGCAT_KV_LORA_RANK, LONGCAT_V_HEAD_DIM), generator=gen) * 0.1).to(
+        torch.bfloat16
+    )
+    w_kc_d = w_kc_cpu.to(device)
+    w_vc_d = w_vc_cpu.to(device)
+    for t_tok in (1, 4, 8, 64, 512):
+        qn_cpu = (torch.randn((t_tok, LONGCAT_SFA_LOCAL_HEADS, LONGCAT_QK_NOPE_DIM), generator=gen) * 0.5).to(
+            torch.bfloat16
+        )
+        ao_cpu = (torch.randn((t_tok, LONGCAT_SFA_LOCAL_HEADS, LONGCAT_KV_LORA_RANK), generator=gen) * 0.5).to(
+            torch.bfloat16
+        )
+        ref_kc = torch.bmm(qn_cpu.float().transpose(0, 1), w_kc_cpu.float()).transpose(0, 1)
+        ref_vc = torch.bmm(ao_cpu.float().transpose(0, 1), w_vc_cpu.float()).transpose(0, 1)
+
+        got_kc = torch_npu.npu_transpose_batchmatmul(
+            qn_cpu.to(device), w_kc_d, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
+        )
+        got_vc = torch_npu.npu_transpose_batchmatmul(
+            ao_cpu.to(device), w_vc_d, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
+        )
+        torch.npu.synchronize()
+        st_kc = compare_tensors(got_kc, ref_kc)
+        st_vc = compare_tensors(got_vc, ref_vc)
+        passed = (
+            st_kc["nan"] == 0
+            and st_kc["inf"] == 0
+            and st_vc["nan"] == 0
+            and st_vc["inf"] == 0
+            and st_kc["rel_l2"] < 0.015
+            and st_vc["rel_l2"] < 0.015
+        )
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] npu_transpose_batchmatmul T={t_tok}: "
+            f"w_kc rel_l2={st_kc['rel_l2']:.6f} cos={st_kc['cos']:.6f} | "
+            f"w_vc rel_l2={st_vc['rel_l2']:.6f} cos={st_vc['cos']:.6f}"
+        )
+        ok &= passed
+
+    # 5D. DeepseekScalingRotaryEmbedding (deepseek_yarn, is_neox_style=False, positions up to 262143)
+    rope = DeepseekScalingRotaryEmbedding(
+        head_size=LONGCAT_QK_ROPE_DIM,
+        rotary_dim=LONGCAT_QK_ROPE_DIM,
+        max_position_embeddings=LONGCAT_ROPE_SCALING["original_max_position_embeddings"],
+        base=LONGCAT_ROPE_THETA,
+        is_neox_style=False,
+        scaling_factor=LONGCAT_ROPE_SCALING["factor"],
+        dtype=torch.bfloat16,
+        beta_fast=LONGCAT_ROPE_SCALING["beta_fast"],
+        beta_slow=LONGCAT_ROPE_SCALING["beta_slow"],
+        mscale=LONGCAT_ROPE_SCALING["mscale"],
+        mscale_all_dim=LONGCAT_ROPE_SCALING["mscale_all_dim"],
+        device=str(device),
+    )
+    pos_list = [0, 1, 15, 2047, 8191, 8192, 16384, 32768, 65536, 131071, 262143]
+    pos_d = torch.tensor(pos_list, dtype=torch.int64, device=device)
+    q_pe_cpu = (torch.randn((len(pos_list), LONGCAT_SFA_LOCAL_HEADS, LONGCAT_QK_ROPE_DIM), generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    k_pe_cpu = (torch.randn((len(pos_list), 1, LONGCAT_QK_ROPE_DIM), generator=gen) * 0.5).to(torch.bfloat16)
+
+    q_npu, k_npu = rope.forward_npu(pos_d, q_pe_cpu.to(device), k_pe_cpu.to(device))
+    q_nat, k_nat = rope.forward_native(pos_d, q_pe_cpu.to(device), k_pe_cpu.to(device))
+    torch.npu.synchronize()
+
+    # npu_interleave_rope emits half-layout for interleaved inputs; check both direct and half->interleaved.
+    st_q_direct = compare_tensors(q_npu, q_nat)
+    st_q_perm = compare_tensors(_half_to_interleaved(q_npu.cpu()), q_nat.cpu())
+    st_k_direct = compare_tensors(k_npu, k_nat)
+    st_k_perm = compare_tensors(_half_to_interleaved(k_npu.cpu()), k_nat.cpu())
+    use_perm = st_q_perm["rel_l2"] < st_q_direct["rel_l2"]
+    st_q_best = st_q_perm if use_perm else st_q_direct
+    st_k_best = st_k_perm if use_perm else st_k_direct
+    layout_tag = "half_output" if use_perm else "interleaved_output"
+
+    # Also verify pairwise attention dot-product Q_pe @ K_pe^T invariance across all positions.
+    dot_npu = torch.einsum("thd,skd->thks", q_npu.cpu().float(), k_npu.cpu().float())
+    dot_nat = torch.einsum("thd,skd->thks", q_nat.cpu().float(), k_nat.cpu().float())
+    st_dot = compare_tensors(dot_npu, dot_nat)
+    passed = (
+        st_q_best["nan"] == 0
+        and st_q_best["inf"] == 0
+        and st_k_best["nan"] == 0
+        and st_k_best["inf"] == 0
+        and st_q_best["rel_l2"] < 0.015
+        and st_k_best["rel_l2"] < 0.015
+        and st_dot["rel_l2"] < 0.015
+    )
+    print(
+        f"  [{'PASS' if passed else 'FAIL'}] deepseek_yarn_rope (pos 0..262143, {layout_tag}): "
+        f"q_rel={st_q_best['rel_l2']:.6f} k_rel={st_k_best['rel_l2']:.6f} "
+        f"dot_rel={st_dot['rel_l2']:.6f} dot_cos={st_dot['cos']:.6f}"
+    )
+    ok &= passed
+
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # CPU self-test (verifies reference & checker logic without NPU)
 # ---------------------------------------------------------------------------
 
@@ -832,14 +1217,40 @@ def run_cpu_selftest() -> int:
     )
     assert (ng >= 0).all()
 
-    # 3. SFA reference self-check.
+    # 3. SFA reference & int32 cumsum self-check.
+    cu_q = torch.tensor([4, 4], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    assert cu_q.dtype == torch.int32 and cu_q.tolist() == [4, 8]
     qn = torch.randn((2, 4, 512), generator=gen).to(torch.bfloat16)
     qp = torch.randn((2, 4, 64), generator=gen).to(torch.bfloat16)
     kn = torch.randn((2, 128, 1, 512), generator=gen).to(torch.bfloat16)
     kp = torch.randn((2, 128, 1, 64), generator=gen).to(torch.bfloat16)
-    si = torch.arange(64, dtype=torch.int32)[None, None, :].repeat(2, 1, 1)
+    si = torch.full((2, 1, 128), -1, dtype=torch.int32)
+    si[:, 0, :64] = torch.arange(64, dtype=torch.int32)
     sfa_out = ref_sparse_flash_attention(qn, qp, kn, kp, si, torch.tensor([[0, 1]], dtype=torch.int32), [2], [150], 0.07)
     assert sfa_out.shape == (2, 4, 512) and torch.isfinite(sfa_out).all()
+
+    # 4. Extra suite references (zero_experts + split_qk_norm + rope layout permutation).
+    h = torch.ones((2, 16), dtype=torch.bfloat16) * 2.0
+    idx = torch.tensor(
+        [
+            [0, 1, 768, 769, 2, 3, 4, 5, 6, 7, 8, 9],
+            [768, 769, 770, 771, 772, 773, 774, 775, 776, 777, 778, 779],
+        ],
+        dtype=torch.int32,
+    )
+    sc = torch.full((2, 12), 0.5, dtype=torch.float32)
+    zr, oi, os_ = ref_zero_experts_identity(idx, sc, h, 768, identity_mask_value=-1)
+    assert torch.allclose(zr[0].float(), torch.full((16,), 2.0))
+    assert torch.allclose(zr[1].float(), torch.full((16,), 12.0))
+    assert oi[0, 2].item() == -1 and oi[0, 3].item() == -1
+    assert oi[1, 0].item() == 0 and (oi[1, 1:] == -1).all()
+    assert os_[0, 2].item() == 0.0 and (os_[1] == 0.0).all()
+
+    fq = torch.randn((2, 2112), generator=gen).to(torch.bfloat16)
+    rq, rkn, rkp = ref_split_qk_norm(fq, torch.ones(1536), torch.ones(512), 1536, 512, 64, 1e-5)
+    assert rq.shape == (2, 1536) and rkn.shape == (2, 1, 512) and rkp.shape == (2, 1, 64)
+    x_perm = torch.arange(12, dtype=torch.float32)
+    assert torch.equal(_half_to_interleaved(_interleaved_to_half(x_perm)), x_perm)
 
     print("[CPU SELFTEST] PASS")
     return 0
@@ -852,7 +1263,7 @@ def main() -> int:
         "--suite",
         nargs="+",
         default=["all"],
-        choices=["all", "indexer", "oe", "sfa", "fp8"],
+        choices=["all", "indexer", "oe", "sfa", "fp8", "extra"],
         help="Which operator suites to run",
     )
     parser.add_argument("--repeats", type=int, default=64, help="Repeat count for stress tests")
@@ -867,7 +1278,7 @@ def main() -> int:
 
     device = torch.device(f"npu:{args.device}")
     torch.npu.set_device(device)
-    suites = ["indexer", "oe", "sfa", "fp8"] if "all" in args.suite else args.suite
+    suites = ["indexer", "oe", "sfa", "fp8", "extra"] if "all" in args.suite else args.suite
 
     all_ok = True
     for s in suites:
@@ -880,6 +1291,8 @@ def main() -> int:
                 all_ok &= run_sfa_suite(device)
             elif s == "fp8":
                 all_ok &= run_fp8_suite(device)
+            elif s == "extra":
+                all_ok &= run_extra_suite(device, args.repeats)
         except Exception:
             print(f"  [ERROR] Suite {s} raised an exception:")
             traceback.print_exc()
