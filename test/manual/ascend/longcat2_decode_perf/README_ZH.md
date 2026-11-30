@@ -86,9 +86,8 @@ python3 -m sglang.launch_server \
   --quantization fp8 --trust-remote-code \
   --served-model-name LongCat-2.0-perf \
   --device npu --attention-backend ascend --dtype bfloat16 --kv-cache-dtype bf16 \
-  --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 --ep-size 1 \
+  --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 \
   --enable-dp-lm-head \
-  --moe-a2a-backend none --moe-runner-backend auto \
   --page-size 128 --mem-fraction-static 0.92 \
   --context-length 69632 --max-total-tokens 98304 \
   --max-running-requests 32 --chunked-prefill-size 8192 \
@@ -97,6 +96,7 @@ python3 -m sglang.launch_server \
   --host 0.0.0.0 --port 10086 2>&1 | tee serve_d64k.log
 ```
 
+省略的服务参数采用默认值 EP1、moe_a2a_backend=none、moe_runner_backend=auto。
 max_running_requests=32 在每个 attention DP worker 上分为 4。
 chunked_prefill_size=8192 在解析后分为每 DP 1024。
 max_total_tokens=98304 是每 worker 的上限。公共前缀被四个请求共享，
