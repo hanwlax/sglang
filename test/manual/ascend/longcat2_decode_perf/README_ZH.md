@@ -314,3 +314,37 @@ canndocs_docs_zh_opslib_ascendiropslist_ascend950opslist_ops_sparseflashattentio
 score=0.917694，source_file=
 ascend-doc/cann-docs/docs/zh/ops-lib/ascendir-ops-list/ascend950_ops_list/ops/SparseFlashAttention.md。
 实际服务调用以本分支 ascend_backend.py 和绿区安装包 schema 为准。
+
+### 绿区 SFA 对照结果与下一步
+
+2026-11-30 的 sfa_compare_20261130_191132：目标 shape 下 torch_npu 为
+81.58215 us/调用，sgl 为84.71225 us/调用，后者约慢3.84%；小用例分别为
+14.40615/16.9917 us。目标用例四份 cache 的 CPU FP64 参考相对 L2 约
+0.228%--0.233%，最大绝对误差约0.000164--0.000173，两者均通过合成输入筛选。
+本轮未观察到换 SFA 入口的收益，服务继续使用 torch_npu。逐项误差统计相同
+不等于已经直接做过两个完整输出张量的 bitwise 比较。
+
+四份采集都记录到20次目标 task。旧脚本停止时仍处于 RECORD 状态，触发
+Incorrect schedule 警告；目前已改为显式 warmup -> RECORD_AND_SAVE -> NONE，
+在结束前导出 active step。此次已观察到的20次 task 结果保留，不为该警告单独
+要求重跑；修正后的 NPU exporter 行为仍需后续实际运行确认。
+
+下一步审查自定义 MlpLightningIndexer 的流水/分核。普通全局 TopK 不含
+init16/local1024 语义，不能直接替换；且以下固定提交的官方文档注明950DT
+普通 lightning_indexer 不支持 FP32 weights，而当前自定义算子使用 FP32。
+参考：https://github.com/Ascend/op-plugin/blob/255eb455f9e569df3a617eb39685d91400400299/docs/zh/custom_APIs/torch_npu/torch_npu-npu_lightning_indexer.md
+实际已安装 SDK 若有扩展支持，需另行核验，不能由通用 Tensor 签名推定。
+
+只读检查（不导入 torch/sgl_kernel_npu、不访问 NPU、不发请求）：
+
+```bash
+git -C longcat2-decode-perf-tools pull --ff-only
+python3 "$T/inspect_indexer.py" \
+  "$PWD/d64k_contiguous_profile_20261130_185325"
+```
+
+输出 KERNEL_PROVENANCE 与一条完整 INDEXER_COUNTERS（包含已有硬件指标和
+Block Num 等原字段）。若安装元数据能定位源码目录，则附带该目录 Git HEAD、
+状态和三个 Indexer 文件 SHA256；可追加 --kernel-source /实际编译源码目录。
+源码 checkout HEAD 不能单独证明当前二进制来源，wheel/direct_url 信息也一并保留。
+该检查用于避免基于不同版本的 tiling/kernel 盲改；没有新增 kernel 或性能结论。

@@ -169,14 +169,19 @@ def run(args):
             with torch_npu.profiler.profile(
                 activities=[torch_npu.profiler.ProfilerActivity.CPU,
                             torch_npu.profiler.ProfilerActivity.NPU],
+                schedule=torch_npu.profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
                 with_stack=False, record_shapes=True,
                 experimental_config=torch_npu.profiler._ExperimentalConfig(
                     profiler_level=torch_npu.profiler.ProfilerLevel.Level1),
                 on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(folder)),
-            ):
+            ) as prof:
+                invoke(0)
+                torch.npu.synchronize()
+                prof.step()  # WARMUP -> RECORD_AND_SAVE
                 for i in range(args.repeats):
                     invoke(i)
                 torch.npu.synchronize()
+                prof.step()  # Export the complete active step before stopping.
             row = dict(case=case, backend=label, checks=checks,
                        cache_banks=len(inputs), query_shape=list(inputs[0]["query"].shape),
                        key_shape=list(inputs[0]["key"].shape),
