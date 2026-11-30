@@ -264,3 +264,53 @@ grep -F LONGCAT_MLA_BMM_LAYOUT serve_d64k_contiguous_bmm.log
 CPU 回归已覆盖布局值/stride 及 QK/V 数学等式；NPU 数值探针、真实服务图捕获、
 Transpose 是否消失与实际 TPOT 仍由绿区实测确认。模型热更新时 bind_or_assign
 可能保留已有存储布局，本实验要求从新进程启动，不使用运行中权重切换。
+
+## 实验 2：SFA 相同契约的单算子筛选
+
+连续权重布局后的 profile 已确认每卡少 608 次向量任务，当前最大的单项仍为
+SparseFlashAttention：BS4、64 heads、NoPE512/RoPE64、TopK2048、page128。
+bench_sfa.py 比较 torch_npu.npu_sparse_flash_attention 与已安装包注册的
+torch.ops.npu.sgl_sparse_flash_attention。不改服务代码，不替换 Indexer，
+不改 TopK、层数、dtype、矩阵维度或量化方案。不能用只支持 BSND、KV8192、
+固定 scale=1/24 的 CCE 路径替换当前 TND/PA、64K、Yarn scale 场景。
+
+先结束本任务的模型服务，使用空闲健康的卡，避免其他负载干扰。更新后执行：
+
+```bash
+cd /mnt/share/hanwlax/workspace/progress/longcat2_0
+git -C longcat2-decode-perf-tools pull --ff-only
+T="$PWD/longcat2-decode-perf-tools/test/manual/ascend/longcat2_decode_perf"
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+timeout 60 npu-smi info -i 0 -t health
+set -o pipefail
+out="sfa_compare_$(date +%Y%m%d_%H%M%S)"
+python3 "$T/bench_sfa.py" --device 0 --out "$out" --compare-sgl \
+  | tee "${out}.log"
+```
+
+设备健康须为 OK。脚本先跑小用例，再跑实际 decode shape：query=[4,64,512]，
+KV=[769,128,1,512]，RoPE64，indices=[4,1,2048]，block_table=[4,544]。
+KV len=65668，前 65536 token 的物理页共享，各请求尾页独立；索引覆盖 init16、
+local1024 和中间1008个随机位置。默认轮换四份独立 cache，减轻只重复一层
+KV 导致的热缓存偏差；可用 --cache-banks 1 补测热缓存，但不能混作同一配置。
+输入数值为合成 BF16，不是实际层激活。
+
+每个候选先对全部输出做 CPU FP64 参考比较，报告最大绝对误差、RMS 和相对 L2。
+门槛 max_abs<=0.001、relative_l2<=0.01 仅适用于本脚本缩放后的合成数据，
+不作为通用 SFA 精度标准或模型精度认证。筛选通过后预热5次，NPU profiler
+采20次目标调用。计时来自 kernel_details.csv，不使用 Python wall clock；
+这是 eager 单算子 task 时间，不能代替图模式服务 TPOT。默认不自动切换服务后端。
+若单次调用产生多个 kernel，task_sum_us_per_call 是累计时间，非墙钟时延；
+single_task_per_call 明确标识是否每次只有一个 SFA task。
+
+回传 SFA_CHECK/SFA_PROFILE 输出和 summary.json。若出现 SKIP_SGL，说明当前
+安装包未注册该入口；不要据本机其他 kernel 源码分支推断绿区安装版本。
+metadata.json 保留软件版本、包路径、原生 schema 和采集参数。CPU 自检：
+python3 "$T/bench_sfa.py" --cpu-self-test，仅验证页映射/参考实现，不触发 NPU。
+
+接口查证：KG 节点
+canndocs_docs_zh_opslib_ascendiropslist_ascend950opslist_ops_sparseflashattention_max_batch_size_64，
+score=0.917694，source_file=
+ascend-doc/cann-docs/docs/zh/ops-lib/ascendir-ops-list/ascend950_ops_list/ops/SparseFlashAttention.md。
+实际服务调用以本分支 ascend_backend.py 和绿区安装包 schema 为准。
