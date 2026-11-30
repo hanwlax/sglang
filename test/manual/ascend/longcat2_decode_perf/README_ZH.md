@@ -10,6 +10,8 @@ Attention、Indexer、量化、RoPE、OE 和 dense MLP 的尺寸沿用原配置�
 
 TP8 / attention DP8 / EP1 对应 attention TP1、MoE TP8，每卡一组完整 Attention，
 每个 DP 同时四条请求，全机 32 条。dense MLP 仍沿用框架的 TP 路径。
+OE/ngram 大表独立按全局 TP8 分片，word embedding 继续使用 Attention TP。
+原始 OE 词表、N/K、分支数、查表结果和投影矩阵尺寸保留。
 每张卡持有 12 个 routed experts 的 TP 分片。2048 的专家中间维度切分后为 256，
 满足 block-FP8 的 128 对齐。专家数量只需能被 EP 整除，EP1 时无需为 8 的倍数。
 MoE 使用 standard dispatcher 和原生 NPU block-FP8 grouped GEMM。
@@ -66,7 +68,7 @@ manifest.json 保存长度、DP 分配和 SHA256。该数据为合成性能输�
 SGLANG_SOURCE_ROOT 指向当前验证过的框架 checkout，工具 checkout 只提供脚本。
 
 ```bash
-export SGLANG_SOURCE_ROOT=/mnt/share/hanwlax/workspace/sglang
+export SGLANG_SOURCE_ROOT="$PWD/longcat2-decode-perf-tools"
 bash "$T/run_perf.sh" --check-only
 bash "$T/run_perf.sh"
 ```
@@ -81,6 +83,33 @@ Transformers，继而报 config.num_layers 缺失。该错误可通过更新启�
 应看到 ACL_IMPORT_OK、SGLANG_SOURCE、LOADED_CONFIG 和 NATIVE_MODEL_OK。
 正式启动也会先执行检查，通过后才启动服务。可用 CANN_ENV、ATB_ENV、MODEL_PATH、
 TOKENIZER_PATH、HTTP_PORT、LOG_FILE 覆盖默认路径和端口。
+
+本分支包含 OE 独立 TP 分片的框架改动，SGLANG_SOURCE_ROOT 必须指向更新后的
+工具/框架 checkout。launcher 默认使用自身所属的 checkout，若环境里已有旧
+SGLANG_SOURCE_ROOT，需按上面命令重新设置。原容器的已安装 kernel 包继续使用。
+
+## OE 251 GiB 单卡 OOM 的更新方式
+
+原 NgramEmbedding 把 OE 表按 Attention TP 分片。DP8 时 Attention TP1，单卡
+申请整张约 251.42 GiB 的 BF16 表，超过 91.75 GiB 显存。
+此分支新增可选 ngram_embedding_use_global_tp，launcher 同时把它传给自检和服务。
+旧裁剪模型可直接复用。新 prepare.py 会在新生成的 config 中写入这个选项。
+
+```bash
+cd /mnt/share/hanwlax/workspace/progress/longcat2_0
+git -C longcat2-decode-perf-tools pull --ff-only
+T="$PWD/longcat2-decode-perf-tools/test/manual/ascend/longcat2_decode_perf"
+export SGLANG_SOURCE_ROOT="$PWD/longcat2-decode-perf-tools"
+bash "$T/run_perf.sh" --check-only
+bash "$T/run_perf.sh"
+```
+
+自检增加 OE_BF16_WEIGHTS，报告原表及 TP8 每卡权重估算。251.42 GiB 表分片后约
+31.43 GiB/卡，其他权重、KV、workspace 和图缓存需另外计入，最终容量以起服为准。
+各 DP 的 OE IDs 先汇集，再对本卡词表分片查表，求和后还原对应 DP 的结果。
+该过程复用现有 DP gather/scatter，支持每组不同请求、空闲 DP 和变长 batch。
+新增一次 ID gather 和一次结果 all-reduce，TPOT 包含其耗时。
+Attention DP8 和 MoE TP8 的布局继续使用前述配置。
 
 省略的服务参数采用默认值 EP1、moe_a2a_backend=none、moe_runner_backend=auto。
 max_running_requests=32 在每个 attention DP worker 上分为 4。
@@ -120,6 +149,8 @@ summary 同时报告请求均值、最慢请求均值和全部请求是否低于
 
 本地使用微型 safetensors 检查专家过滤、router 切片、38 层配置和 Attention 保留。
 使用模拟原生 SSE 服务检查八个 DP 的预热/探测、32 条请求分配和缓存校验。
+CPU/Gloo 8 进程检查了每 DP BS4、变长/空闲 DP、全空 batch 的 OE 查表和投影结果，
+并检查权重分配缩为 1/8 且词表/投影尺寸一致。NPU 图捕获与 HCCL 仍待绿区验证。
 绿区完整权重裁剪、起服、显存容量和 6ms 目标均需实机验证。
 
 若另测 EP8/DeepEP 配置，可用 prepare.py model --experts 96 --ep-size 8，

@@ -57,6 +57,8 @@ printf 'mock python completed\\n'
         calls = self.calls.read_text().splitlines()
         self.assertEqual(len(calls), 2)
         self.assertIn("-m sglang.launch_server", calls[1])
+        for call in calls:
+            self.assertIn('{"ngram_embedding_use_global_tp": true}', call)
 
     def test_missing_acl_stops_before_server_launch(self):
         self.env["TEST_FAIL_CHECK"] = "1"

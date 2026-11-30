@@ -5,10 +5,11 @@ set -eo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CANN_ENV=${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}
 ATB_ENV=${ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}
-SGLANG_SOURCE_ROOT=${SGLANG_SOURCE_ROOT:-/mnt/share/hanwlax/workspace/sglang}
+SGLANG_SOURCE_ROOT=${SGLANG_SOURCE_ROOT:-$(cd "$SCRIPT_DIR/../../../.." && pwd)}
 MODEL_PATH=${MODEL_PATH:-/mnt/share/weight/LongCat-2.0-FP8-perf-e12-tp8}
 TOKENIZER_PATH=${TOKENIZER_PATH:-/mnt/share/weight/LongCat-2.0-FP8}
 LOG_FILE=${LOG_FILE:-serve_d64k.log}
+MODEL_OVERRIDE_ARGS=${MODEL_OVERRIDE_ARGS:-'{"ngram_embedding_use_global_tp": true}'}
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY PYTHONPATH
 unset ASCEND_LAUNCH_BLOCKING LC_ROPE_DIR
@@ -33,7 +34,8 @@ export ASCEND_USE_FIA=1
 export SGLANG_NPU_USE_MLAPO=0
 export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=0
 
-python3 "$SCRIPT_DIR/prepare.py" check --dest "$MODEL_PATH"
+python3 "$SCRIPT_DIR/prepare.py" check --dest "$MODEL_PATH" \
+    --model-override-args "$MODEL_OVERRIDE_ARGS"
 if [[ "${1:-}" == --check-only ]]; then
     exit 0
 fi
@@ -46,6 +48,7 @@ python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" --tokenizer-path "$TOKENIZER_PATH" \
     --served-model-name LongCat-2.0-perf --quantization fp8 --trust-remote-code \
     --model-loader-extra-config '{"enable_multithread_load": true}' \
+    --json-model-override-args "$MODEL_OVERRIDE_ARGS" \
     --device npu --attention-backend ascend --dtype bfloat16 --kv-cache-dtype bf16 \
     --nnodes 1 --node-rank 0 --tp-size 8 --attn-dp-size 8 --enable-dp-lm-head \
     --page-size 128 --mem-fraction-static 0.92 \

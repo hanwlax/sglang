@@ -2,7 +2,12 @@ import torch
 from torch import nn
 from torch.nn import Parameter
 
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    dp_gather_replicate,
+    dp_scatter,
+    get_global_dp_buffer_len,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils import is_npu
@@ -24,6 +29,7 @@ class NgramEmbedding(torch.nn.Module):
         over_embedding_k: int,
         over_embedding_n: int,
         eos_token_id: int,
+        use_global_tp_for_oe: bool = False,
     ):
         super().__init__()
         assert over_embedding_n > 1, (
@@ -54,10 +60,11 @@ class NgramEmbedding(torch.nn.Module):
                 self.exclusive_oe_embedder_size_sums[i]
                 + int(over_embedding_m + i * 2 + 1)
             )
+        self.use_global_tp_for_oe = use_global_tp_for_oe and use_attn_tp_group
         self.oe_embeder = VocabParallelEmbedding(
             num_embeddings=int(self.exclusive_oe_embedder_size_sums[-1]),
             embedding_dim=oe_hidden_dim,
-            use_attn_tp_group=use_attn_tp_group,
+            use_attn_tp_group=use_attn_tp_group and not self.use_global_tp_for_oe,
         )
 
         self.oe_projection = nn.Parameter(
@@ -84,6 +91,27 @@ class NgramEmbedding(torch.nn.Module):
                 self.oe_mods[n - 2][k] = mod
                 for delta in range(self.over_embedding_n):
                     self.oe_weights[n - 2][k][delta] = pow(num_embeddings, delta, mod)
+
+    def _lookup_oe(self, ids: torch.Tensor, forward_batch: ForwardBatch):
+        if not self.use_global_tp_for_oe:
+            return self.oe_embeder(ids.transpose(0, 1).contiguous())
+
+        # DP ranks own different token histories. Gather their lookup IDs before
+        # reducing vocab-sharded rows across global TP, then restore DP ownership.
+        rows = get_global_dp_buffer_len()
+        global_ids = ids.new_empty((rows, self.n_grams))
+        dp_gather_replicate(global_ids, ids.clone(), forward_batch)
+        if rows == 0:
+            return self.oe_embeder.weight.new_empty(
+                (self.n_grams, ids.shape[0], self.oe_embeder.embedding_dim)
+            )
+        partial = self.oe_embeder._embed_local_shard(global_ids).flatten(1)
+        values = self.oe_embeder.tp_group.all_reduce(partial)
+        local = values.new_empty((ids.shape[0], values.shape[1]))
+        dp_scatter(local, values, forward_batch)
+        return local.view(
+            ids.shape[0], self.n_grams, self.oe_embeder.embedding_dim
+        ).transpose(0, 1).contiguous()
 
     def init_buffers(
         self, max_running_requests: int, chunked_prefill_size: int, device: str
@@ -244,8 +272,8 @@ class NgramEmbedding(torch.nn.Module):
         )
         all_hidden_states[0] = self.word_embeder(input_ids)
         # oe_hidden_states: [12, seq_len, hidden_dim / 12]
-        oe_hidden_states = self.oe_embeder(
-            self.oe_n_gram_ids[: len(input_ids)].permute(1, 0).contiguous()
+        oe_hidden_states = self._lookup_oe(
+            self.oe_n_gram_ids[: len(input_ids)], forward_batch
         )
         torch.bmm(oe_hidden_states, self.oe_projection, out=all_hidden_states[1:])
         return all_hidden_states.mean(dim=0)

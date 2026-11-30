@@ -592,6 +592,9 @@ class LongcatFlashModel(nn.Module):
                 over_embedding_k=config.ngram_embedding_k,
                 over_embedding_n=config.ngram_embedding_n,
                 eos_token_id=config.eos_token_id,
+                use_global_tp_for_oe=getattr(
+                    config, "ngram_embedding_use_global_tp", False
+                ),
             )
         else:
             self.use_ngram_embedding = False

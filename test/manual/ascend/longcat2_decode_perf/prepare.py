@@ -104,7 +104,8 @@ def model(args):
             if filename.name not in {"config.json", "model.safetensors.index.json"}:
                 (dest / filename.name).symlink_to(filename)
     cfg.update(num_layers=38, num_hidden_layers=38, ep_size=args.ep_size, n_routed_experts=args.experts,
-               moe_topk=topk, zero_expert_num=zero_experts)
+               moe_topk=topk, zero_expert_num=zero_experts,
+               ngram_embedding_use_global_tp=True)
     write_json(dest / "config.json", cfg)
     write_json(dest / "model.safetensors.index.json",
                {"metadata": {"total_size": total}, "weight_map": retained})
@@ -164,7 +165,8 @@ def check(args):
 
     print("ACL_IMPORT_OK", acl.__file__, flush=True)
     print("SGLANG_SOURCE", sglang.__file__, flush=True)
-    config = get_config(str(args.dest.resolve()), trust_remote_code=True)
+    config = get_config(str(args.dest.resolve()), trust_remote_code=True,
+                        model_override_args=json.loads(args.model_override_args))
     print("LOADED_CONFIG", json.dumps({
         "class": type(config).__module__, "architectures": config.architectures,
         "model_type": config.model_type,
@@ -180,6 +182,17 @@ def check(args):
     if arch != "LongcatFlashForCausalLM" or model_class.__module__ != "sglang.srt.models.longcat_flash":
         raise RuntimeError(f"Unexpected model selection: {arch}, {model_class.__module__}")
     print("NATIVE_MODEL_OK", inspect.getfile(model_class), flush=True)
+    if getattr(config, "ngram_embedding_use_global_tp", False):
+        from sglang.srt.layers.n_gram_embedding import NgramEmbedding
+
+        if "use_global_tp_for_oe" not in inspect.signature(NgramEmbedding).parameters:
+            raise RuntimeError("Framework lacks global-TP OE support; use the updated performance checkout")
+        count = (config.ngram_embedding_n - 1) * config.ngram_embedding_k
+        rows = sum(config.ngram_embedding_m + 2 * i + 1 for i in range(count))
+        columns = config.hidden_size // count
+        total = rows * columns * 2  # This launcher uses BF16 embeddings.
+        print("OE_BF16_WEIGHTS", json.dumps({"global_tp": 8,
+              "full_gib": total / 2**30, "per_card_gib": total / 8 / 2**30}), flush=True)
 
 
 if __name__ == "__main__":
@@ -196,5 +209,6 @@ if __name__ == "__main__":
     d.add_argument("--out", required=True, type=Path)
     c = sub.add_parser("check")
     c.add_argument("--dest", required=True, type=Path)
+    c.add_argument("--model-override-args", default="{}")
     args = parser.parse_args()
     {"model": model, "dataset": dataset, "check": check}[args.action](args)
