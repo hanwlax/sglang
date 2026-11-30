@@ -32,7 +32,7 @@ def validate_server_config(info, ep_size):
     return config
 
 
-async def request(session, url, body, record):
+async def request(session, url, body, record, on_progress=None):
     begin = time.perf_counter()
     first = last = None
     first_count = last_count = 0
@@ -59,6 +59,8 @@ async def request(session, url, body, record):
                     if first is None:
                         first, first_count = last, count
                     last_count = count
+                    if on_progress is not None:
+                        on_progress(body["rid"], count)
     if not done or first is None or (meta.get("finish_reason") or {}).get("type") != "length":
         raise RuntimeError(f"Incomplete response {body['rid']}: {meta}")
     if last_count != body["sampling_params"]["max_new_tokens"]:
@@ -71,6 +73,36 @@ async def request(session, url, body, record):
               "tpot_ms": (last - first) * 1000 / steps if steps else None,
               "meta_info": meta}
     return result
+
+
+class ProfileTrigger:
+    """Arm one server-side capture after every measured request is decoding."""
+
+    def __init__(self, request_ids, threshold):
+        self.progress = dict.fromkeys(request_ids, 0)
+        self.threshold = threshold
+        self.ready = asyncio.Event()
+
+    def update(self, rid, count):
+        self.progress[rid] = max(self.progress[rid], count)
+        if min(self.progress.values()) >= self.threshold:
+            self.ready.set()
+
+    async def capture(self, session, url, folder, steps, record):
+        await self.ready.wait()
+        if max(self.progress.values()) + steps >= 1024:
+            raise RuntimeError("Profile window missed: some requests are too close to completion")
+        payload = {"output_dir": str(folder), "num_steps": steps,
+                   "activities": ["CPU", "GPU"], "with_stack": False,
+                   "record_shapes": True, "detailed_annotations": True}
+        evidence = {"request": payload, "completion_tokens_at_trigger": dict(self.progress)}
+        record.write_text(json.dumps(evidence, indent=2))
+        async with session.post(url + "/start_profile", json=payload) as response:
+            evidence["status"] = response.status
+            evidence["response"] = await response.text()
+            record.write_text(json.dumps(evidence, indent=2))
+            response.raise_for_status()
+        print(f"PROFILE_STARTED: {folder}; automatic stop after {steps} forward steps", flush=True)
 
 
 async def main(args):
@@ -97,8 +129,8 @@ async def main(args):
                 if endpoint == "get_server_info":
                     validate_server_config(json.loads(text), args.ep_size)
 
-        async def send(body, tag):
-            return await request(session, args.url, body, args.out / (tag + ".sse"))
+        async def send(body, tag, on_progress=None):
+            return await request(session, args.url, body, args.out / (tag + ".sse"), on_progress)
 
         warm = []
         for rank in range(8):
@@ -125,13 +157,29 @@ async def main(args):
             raise RuntimeError(f"Warm cache probe below {minimum}, see probes.json")
         print(f"All 8 DP prefix probes passed, cached_tokens >= {minimum}", flush=True)
 
-        futures = []
         for i, row in enumerate(rows):
             row["rid"] = f"d64k-{run_id}-req{i}"
-            futures.append(send(row, f"request-{i:02}"))
+        profile_dir = getattr(args, "profile_dir", None)
+        trigger = profile_task = None
+        if profile_dir is not None:
+            trigger = ProfileTrigger([row["rid"] for row in rows], args.profile_after_tokens)
+            profile_task = asyncio.create_task(trigger.capture(
+                session, args.url, profile_dir, args.profile_steps, args.out / "profile_request.json"))
+        futures = [send(row, f"request-{i:02}", trigger.update if trigger else None)
+                   for i, row in enumerate(rows)]
         results = await asyncio.gather(*futures, return_exceptions=True)
         valid = []
         errors = []
+        if profile_task is not None:
+            if not trigger.ready.is_set():
+                profile_task.cancel()
+                await asyncio.gather(profile_task, return_exceptions=True)
+                errors.append("Profile not triggered: not all 32 requests reached the token threshold")
+            else:
+                try:
+                    await profile_task
+                except Exception as exc:
+                    errors.append(f"Profile start failed: {exc!r}")
         with (args.out / "results.jsonl").open("w") as out:
             for result in results:
                 if isinstance(result, BaseException):
@@ -144,6 +192,8 @@ async def main(args):
         cache_ok = complete and all((r["cached_tokens"] or 0) >= minimum for r in valid)
         values = [r["tpot_ms"] for r in valid if r["tpot_ms"] is not None]
         summary = {"requests": len(valid), "errors": errors,
+                   "profile_enabled": profile_dir is not None,
+                   "latency_run_kind": "profile_overhead_included" if profile_dir else "baseline",
                    "original_model_performance_equivalence_verified": False,
                    "prefix_sha256": digest, "cache_verified": cache_ok,
                    "tpot_mean_ms": statistics.mean(values) if values else None,
@@ -165,4 +215,14 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--page-size", type=int, default=128)
     parser.add_argument("--ep-size", type=int, choices=[1, 2, 4, 8], default=1)
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--profile-dir", type=Path, help="New absolute directory on the server host")
+    parser.add_argument("--profile-after-tokens", type=int, default=128)
+    parser.add_argument("--profile-steps", type=int, default=4)
+    args = parser.parse_args()
+    if args.profile_dir is not None:
+        if not args.profile_dir.is_absolute() or args.profile_dir.exists():
+            parser.error("--profile-dir must be a new absolute server-host directory")
+        if (not 1 <= args.profile_after_tokens < 1024 or not 1 <= args.profile_steps <= 16
+                or args.profile_after_tokens + args.profile_steps >= 1024):
+            parser.error("Profile threshold must leave room for 1..16 capture steps before token 1024")
+    asyncio.run(main(args))

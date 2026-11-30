@@ -156,3 +156,44 @@ CPU/Gloo 8 进程检查了每 DP BS4、变长/空闲 DP、全空 batch 的 OE �
 
 若另测 EP8/DeepEP 配置，可用 prepare.py model --experts 96 --ep-size 8，
 并在 run.py 中传 --ep-size 8，服务侧对应设置 EP8 和 DeepEP。
+
+## 稳态 decode 采集（保持当前服务配置）
+
+更新客户端工具即可，不需要为此次采集重新裁剪权重或重启服务。
+先保存未开启 profiler 的基线，再单独跑下面的诊断轮。采集期间不要发送其他业务请求，
+不要同时运行其他 profiler。客户端与服务运行在同一台主机，输出目录必须是新绝对路径。
+
+```bash
+cd /mnt/share/hanwlax/workspace/progress/longcat2_0
+git -C longcat2-decode-perf-tools pull --ff-only
+T="$PWD/longcat2-decode-perf-tools/test/manual/ascend/longcat2_decode_perf"
+stamp=$(date +%Y%m%d_%H%M%S)
+prof="$PWD/d64k_profile_$stamp"
+out="$PWD/d64k_profile_client_$stamp"
+python3 "$T/run.py" --data d64k_o1k_b32 --out "$out" \
+    --profile-dir "$prof" --profile-after-tokens 128 --profile-steps 4
+python3 "$T/profile_summary.py" "$prof" --top 20 | tee "$out/profile_summary.txt"
+grep -E 'Decode batch|Profiling|profiling' serve_d64k.log | tail -n 48
+cat "$out/profile_request.json"
+```
+
+脚本仍完成八个 DP 的预热和缓存探测，再发 32 条输出 1024 token 的请求。
+所有正式请求均收到至少 128 token 后，才调用 /start_profile，传入 num_steps=4；
+服务端自动停止和导出，不需要手动 /stop_profile。CPU/GPU 是本分支 HTTP 参数名，
+NPU 平台会映射到 torch_npu 的 CPU/NPU activities。关闭调用栈，记录形状和详细迭代标记。
+profile_request.json 保存实际参数、触发时每条请求的 token 数及接口响应。
+HTTP 成功仅证明启动请求被接受；须结合服务日志和落盘 CSV 确认采集完成。
+检查稳定阶段各 DP running-req=4、npu graph=True。日志路径若用 LOG_FILE 改过，
+上面 grep 应改为实际服务日志。若 CSV 尚未生成，先看自动停止和导出日志，不要重复发采集。
+
+诊断轮 summary.json 的 latency_run_kind=profile_overhead_included，不能拿它替换
+未采集的 TPOT 基线。profile_summary.py 优先读 kernel_details.csv，缺失时读
+op_statistic.csv。按文件和设备分别列出前 20 项名称、类型、调用次数、总时间及平均时间。
+不同 stream 的 task 可以重叠，总时间之和不等于墙钟时间；task 时间线范围/区间并集
+也不代表完整 decode 步耗时。不同进程的 device ID 可能均为 0，需保留完整文件路径。
+本轮先据此找热点；不将 task 总和直接除以 4 当作 TPOT，也不从名称推定瓶颈。
+
+源码依据：managers/io_struct.py 的 ProfileReq 和
+managers/scheduler_components/profiler_manager.py 的 _profile/_profile_batch_predicate。
+CPU 测试覆盖全部请求到达阈值后才采集，以及重叠 task 和不同设备分开统计。
+本地模拟不能替代绿区 NPU profiler 的实际采集验证。
