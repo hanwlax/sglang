@@ -826,7 +826,10 @@ def run_cpu_selftest() -> int:
     oe_w, oe_m, oe_s = make_oe_tables()
     ctx = torch.tensor([[-1, -1, 10, 20, 30], [5, 5, 5, 5, 5]], dtype=torch.int32)
     ng = ref_compute_n_gram_ids(oe_w, oe_m, oe_s, ctx)
-    assert ng.shape == (2, 12) and ng.dtype == torch.int32
+    expected_n_grams = (LONGCAT_OE_N - 1) * LONGCAT_OE_K
+    assert ng.shape == (2, expected_n_grams) and ng.dtype == torch.int32, (
+        f"unexpected ng shape/dtype: {ng.shape}/{ng.dtype}"
+    )
     assert (ng >= 0).all()
 
     # 3. SFA reference self-check.
