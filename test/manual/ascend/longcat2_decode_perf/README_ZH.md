@@ -197,3 +197,22 @@ op_statistic.csv。按文件和设备分别列出前 20 项名称、类型、调
 managers/scheduler_components/profiler_manager.py 的 _profile/_profile_batch_predicate。
 CPU 测试覆盖全部请求到达阈值后才采集，以及重叠 task 和不同设备分开统计。
 本地模拟不能替代绿区 NPU profiler 的实际采集验证。
+
+### HCCL 控制任务与计算任务的区间核查
+
+若 trace 的 NPU cat 为空，或者 HcclLaunchAicpuKernel 累计时间与 step 的
+Communication 字段明显不一致，读取已有 kernel_details.csv：
+
+```bash
+git -C longcat2-decode-perf-tools pull --ff-only
+python3 "$T/profile_intervals.py" "$prof" --devices 0 7 --top 8 \
+  | tee "$out/profile_intervals.txt"
+```
+
+不重启、不发推理请求，也不需要 NPU。输出按 CSV 核心类型的统计、三类名称的
+区间并集（hccl_launch、hcom_named、other_tasks），以及 HCCL launch 与其他
+任务重叠/独占的时间。名称分类仅是字面匹配，不等同于 profiler 的 Computing/
+Communication 分类；独占区间也不是删除该任务能获得的加速收益，因为依赖仍存在。
+同时按类型、核心、输入 shape/dtype 列出其他热点任务，保留原始核心标签。
+时间覆盖完整采集窗口，不按 CPU step 提交时长切分异步设备任务。
+--devices 对应 CSV 的 Device_id，默认可省略以输出全部设备。
