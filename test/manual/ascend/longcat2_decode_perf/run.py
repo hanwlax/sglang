@@ -131,6 +131,7 @@ async def main(args):
         cache_ok = complete and all((r["cached_tokens"] or 0) >= minimum for r in valid)
         values = [r["tpot_ms"] for r in valid if r["tpot_ms"] is not None]
         summary = {"requests": len(valid), "errors": errors,
+                   "original_model_performance_equivalence_verified": False,
                    "prefix_sha256": digest, "cache_verified": cache_ok,
                    "tpot_mean_ms": statistics.mean(values) if values else None,
                    "tpot_max_request_ms": max(values) if values else None,

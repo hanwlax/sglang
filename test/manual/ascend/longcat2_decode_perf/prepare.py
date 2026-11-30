@@ -29,11 +29,21 @@ def model(args):
     if layers != 38:
         raise ValueError(f"Expected full 38 blocks, got {layers}")
     old_experts = cfg["n_routed_experts"]
+    old_zero_experts = cfg.get("zero_expert_num", 0)
     topk = args.topk if args.topk is not None else cfg["moe_topk"]
+    if topk != cfg["moe_topk"]:
+        raise ValueError("Performance preparation must preserve the original moe_topk")
     if not 8 <= args.experts <= old_experts or args.experts % 8:
         raise ValueError("Experts must be a multiple of 8, between 8 and original count")
     if not 1 <= topk <= args.experts:
         raise ValueError("Require 1 <= topk <= experts")
+    scaled_zero = old_zero_experts * args.experts
+    if scaled_zero % old_experts:
+        raise ValueError("Expert count must preserve the exact routed/identity expert ratio")
+    zero_experts = scaled_zero // old_experts
+    router_rows = list(range(args.experts)) + list(
+        range(old_experts, old_experts + zero_experts)
+    )
     if cfg.get("quantization_config", {}).get("quant_method") != "fp8":
         raise ValueError("This preparation expects the full FP8 checkpoint")
     index = json.loads((source / "model.safetensors.index.json").read_text())
@@ -60,10 +70,10 @@ def model(args):
             for key in selected:
                 if key in router_keys:
                     t = shard.get_tensor(key)
-                    expected = old_experts + cfg.get("zero_expert_num", 0)
+                    expected = old_experts + old_zero_experts
                     if t.shape[0] != expected:
                         raise ValueError(f"Unexpected router shape {key}: {t.shape}")
-                    tensors[key] = t[: args.experts].contiguous()
+                    tensors[key] = t[router_rows].contiguous()
                     size = tensors[key].numel() * tensors[key].element_size()
                 else:
                     sl = shard.get_slice(key)
@@ -90,13 +100,16 @@ def model(args):
             if filename.name not in {"config.json", "model.safetensors.index.json"}:
                 (dest / filename.name).symlink_to(filename)
     cfg.update(num_layers=38, num_hidden_layers=38, n_routed_experts=args.experts,
-               moe_topk=topk, zero_expert_num=0, zero_expert_type=None)
+               moe_topk=topk, zero_expert_num=zero_experts)
     write_json(dest / "config.json", cfg)
     write_json(dest / "model.safetensors.index.json",
                {"metadata": {"total_size": total}, "weight_map": retained})
     write_json(dest / "PERF_PREPARATION.json", {"source": str(source), "blocks": 38,
                "experts_before": old_experts, "experts_after": args.experts,
-               "moe_topk": topk, "zero_expert_num": 0,
+               "moe_topk": topk, "zero_experts_before": old_zero_experts,
+               "zero_experts_after": zero_experts,
+               "original_compute_equivalence_verified": False,
+               "limitation": "Router pool, realized identity choices, expert grouping and weight reuse change",
                "retained_tensor_bytes": total, "mtp_weights_retained": False})
     print(f"Prepared {dest}, retained tensor bytes={total}")
 
@@ -136,7 +149,7 @@ if __name__ == "__main__":
     m = sub.add_parser("model")
     m.add_argument("--source", required=True, type=Path)
     m.add_argument("--dest", required=True, type=Path)
-    m.add_argument("--experts", type=int, default=16)
+    m.add_argument("--experts", type=int, default=96)
     m.add_argument("--topk", type=int)
     d = sub.add_parser("dataset")
     d.add_argument("--tokenizer", required=True)

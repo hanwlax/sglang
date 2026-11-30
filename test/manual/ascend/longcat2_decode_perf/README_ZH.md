@@ -1,13 +1,24 @@
 # LongCat-2.0 单机 64K / 1K Decode 性能准备
 
 此方案保留 38 个 block，每个 block 的两段 Attention 和两段 dense MLP。
-默认从每层保留前 16 个 routed experts，moe_topk 沿用原值 12，zero experts 设为 0。
+默认从每层保留前 96 个 routed experts，moe_topk 沿用原值 12。
+原配置若为 768 routed / 128 identity，则裁为 96 routed / 16 identity，
+保持候选专家的数量比例，并保留 zero_expert_type。router 中的 routed 行和
+identity 行分别保留对应的原始行。
 Attention、Indexer、量化、RoPE、OE 和 dense MLP 的尺寸沿用原配置。
 裁剪后权重用于性能实验，输出没有原模型的精度含义。
 
 TP8 / attention DP8 / EP8 对应 attention TP1、MoE TP1，每卡一组完整 Attention，
 每个 DP 同时四条请求，全机 32 条。dense MLP 仍沿用框架的 TP 路径。
-此配置测量包含缩减后的 MoE 和通信，不能据此声称完整 768 专家模型达到同一 TPOT。
+裁剪目的是减少常驻权重以适配单机，保留完整网络深度、top-k 和专家 MLP 尺寸。
+相同候选比例不能保证相同的实际 identity 激活数。缩小专家池还会改变 router
+计算量、grouped GEMM 分组、负载分布和权重缓存复用。因此此配置是近似性能实验，
+原模型计算量及性能等价性尚未验证。PERF_PREPARATION.json 明确记录这一限制。
+仅改变 config 无法保证原始逐 token 路由负载；严格复现需使用原模型的路由轨迹，
+并在算子层维持逻辑专家分组和通信布局。完整原模型的 TPOT 仍需完整部署验证。
+
+早期提交 76963ffd342e 的 e16 / zero=0 方案改变了实际参与 MLP 的槽位数，
+该方案只适合装载检查。此前已生成的 e16 模型需重新准备本轮近似实验。
 本轮默认关闭 NEXTN，保留 decode 图，按单步单 token 计时。
 
 ## 拉取工具
@@ -32,8 +43,8 @@ MTP 权重在此 NEXTN-off 配置中删除。
 ```bash
 python3 "$T/prepare.py" model \
   --source /mnt/share/weight/LongCat-2.0-FP8 \
-  --dest /mnt/share/weight/LongCat-2.0-FP8-perf-e16 \
-  --experts 16
+  --dest /mnt/share/weight/LongCat-2.0-FP8-perf-e96 \
+  --experts 96
 
 python3 "$T/prepare.py" dataset \
   --tokenizer /mnt/share/weight/LongCat-2.0-FP8 \
@@ -70,7 +81,7 @@ export SGLANG_NPU_USE_MLAPO=0
 export ASCEND_USE_FIA=1
 
 python3 -m sglang.launch_server \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-perf-e16 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-perf-e96 \
   --tokenizer-path /mnt/share/weight/LongCat-2.0-FP8 \
   --quantization fp8 --trust-remote-code \
   --served-model-name LongCat-2.0-perf \
