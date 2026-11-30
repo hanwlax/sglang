@@ -156,6 +156,16 @@ _LONGCAT_FLASH_ROUTER_HPC_GEMM_MIN_M = {
 }
 
 
+def _prepare_longcat_mla_bmm_weights(w_kc, w_vc, *, contiguous=False):
+    """Keep the same absorbed weights, optionally in NPU BMM's ND layout."""
+    if contiguous:
+        return w_kc.contiguous(), w_vc.transpose(1, 2).contiguous()
+    return (
+        w_kc.transpose(1, 2).contiguous().transpose(1, 2),
+        w_vc.contiguous().transpose(1, 2),
+    )
+
+
 class LongcatFlashMLP(nn.Module):
     def __init__(
         self,
@@ -864,13 +874,23 @@ class LongcatFlashForCausalLM(nn.Module):
                     0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
                 ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
                 if not use_deep_gemm_bmm:
-                    self_attn.w_kc = bind_or_assign(
-                        self_attn.w_kc,
-                        w_kc.transpose(1, 2).contiguous().transpose(1, 2),
+                    contiguous_bmm_weights = _is_npu and getattr(
+                        self.config, "npu_mla_contiguous_bmm_weights", False
                     )
-                    self_attn.w_vc = bind_or_assign(
-                        self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
+                    w_kc, w_vc = _prepare_longcat_mla_bmm_weights(
+                        w_kc, w_vc, contiguous=contiguous_bmm_weights
                     )
+                    self_attn.w_kc = bind_or_assign(self_attn.w_kc, w_kc)
+                    self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
+                    if contiguous_bmm_weights and layer_id == 0 and i == 0:
+                        logger.info(
+                            "LONGCAT_MLA_BMM_LAYOUT contiguous=True "
+                            "w_kc_shape=%s w_kc_stride=%s w_vc_shape=%s w_vc_stride=%s",
+                            tuple(self_attn.w_kc.shape),
+                            self_attn.w_kc.stride(),
+                            tuple(self_attn.w_vc.shape),
+                            self_attn.w_vc.stride(),
+                        )
                     if (
                         hasattr(self_attn.kv_b_proj, "weight_scale")
                         and self_attn.w_scale is None

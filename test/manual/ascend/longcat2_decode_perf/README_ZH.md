@@ -216,3 +216,51 @@ Communication 分类；独占区间也不是删除该任务能获得的加速收
 同时按类型、核心、输入 shape/dtype 列出其他热点任务，保留原始核心标签。
 时间覆盖完整采集窗口，不按 CPU step 提交时长切分异步设备任务。
 --devices 对应 CSV 的 Device_id，默认可省略以输出全部设备。
+
+## 实验 1：在加载阶段准备连续的 MLA BMM 权重
+
+默认关闭。模型 override npu_mla_contiguous_bmm_weights=true 仅在 NPU 的
+LongCat 专用 post_load_weights、非 DeepGEMM BMM 路径生效。改变派生 BF16
+w_kc/w_vc 的物理 stride，保持 shape、元素值、量化/反量化和前向 BMM 调用不变。
+原路径保留非连续转置视图，aclnnTransposeBatchMatMul 在接收这些权重时需要
+Contiguous；当前采集中的两个大权重 Transpose 合计约 2.24 ms/步。
+消除这些转置是待验证的目标，不是已测得的加速结果，也不能单独将 41 ms 降到 6 ms。
+
+先结束当前服务，在空闲且健康的卡上执行下面的数值检查。探针使用合成 BF16
+派生权重和现有 NPU BMM，不执行 FP8 权重加载，也不测性能。检查 QK/V 两次
+BMM，在 tokens=1/4/8 时原布局与新布局输出逐元素相等；任何不相等均返回非零，
+此时不要启用服务实验。检查健康状态、source CANN/ATB 环境后执行：
+
+```bash
+cd /mnt/share/hanwlax/workspace/progress/longcat2_0
+git -C longcat2-decode-perf-tools pull --ff-only
+export SGLANG_SOURCE_ROOT="$PWD/longcat2-decode-perf-tools"
+T="$SGLANG_SOURCE_ROOT/test/manual/ascend/longcat2_decode_perf"
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+timeout 60 npu-smi info -i 0 -t health
+python3 "$T/check_mla_bmm_layout.py" --device 0 | tee mla_bmm_layout_check.txt
+```
+
+健康状态必须为 OK，数值检查必须全部 exact=true 且打印 PASS。再启动实验服务：
+
+```bash
+MODEL_OVERRIDE_ARGS='{"ngram_embedding_use_global_tp":true,"npu_mla_contiguous_bmm_weights":true}' \
+LOG_FILE=serve_d64k_contiguous_bmm.log bash "$T/run_perf.sh"
+```
+
+本次服务必须使用更新的 SGLANG_SOURCE_ROOT。每个 rank 的首个 Attention 会打印
+LONGCAT_MLA_BMM_LAYOUT contiguous=True 和实际权重 shape/stride。
+另一个终端保持原 64K/1K/BS32 数据和所有其他参数不变，测量不带 profiler 的 TPOT：
+
+```bash
+T="$PWD/longcat2-decode-perf-tools/test/manual/ascend/longcat2_decode_perf"
+out="d64k_contiguous_bmm_$(date +%Y%m%d_%H%M%S)"
+python3 "$T/run.py" --data d64k_o1k_b32 --out "$out" && cat "$out/summary.json"
+grep -F LONGCAT_MLA_BMM_LAYOUT serve_d64k_contiguous_bmm.log
+```
+
+回退：结束本次服务，再以 launcher 默认 MODEL_OVERRIDE_ARGS（仅 OE 分片）重启。
+CPU 回归已覆盖布局值/stride 及 QK/V 数学等式；NPU 数值探针、真实服务图捕获、
+Transpose 是否消失与实际 TPOT 仍由绿区实测确认。模型热更新时 bind_or_assign
+可能保留已有存储布局，本实验要求从新进程启动，不使用运行中权重切换。
