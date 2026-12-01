@@ -25,7 +25,7 @@ python3 scripts/longcat2_950dt/verify_38layer_stream.py --cpu-selftest
 
 ## 1. 路线 1：单机 8 卡裁 8 层真 SGLang（`ascend_ops`）vs CPU FP32
 
-### 1.1 终端 A：启动 8 层 Eager 采集服务（含 NEXTN + Ascend Ops）
+### 1.1 终端 A：启动 8 层 Eager 采集服务（对齐你的 `LongCat-2.0-FP8-cut` + `ascend_ops` 配置）
 
 ```bash
 cd /mnt/share/hanwlax/workspace/sglang
@@ -33,10 +33,9 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 mkdir -p "$OUT_ROOT"
 rm -rf "$OUT_ROOT/capture_8layer"
 
-MODEL_PATH=/mnt/share/weight/LongCat-2.0-FP8 \
-NUM_LAYERS=8 \
+MODEL_PATH=/mnt/share/weight/LongCat-2.0-FP8-cut \
 GRAPH_MODE=eager \
-ENABLE_NEXTN=1 \
+ENABLE_NEXTN=0 \
 OUT_ROOT="$OUT_ROOT" \
 CAPTURE_DIR="$OUT_ROOT/capture_8layer" \
 CAPTURE_MIN_SEQ_LEN=7000 \
@@ -44,7 +43,7 @@ CAPTURE_MAX_STEPS=8 \
 bash scripts/longcat2_950dt/launch_2layer_ascend_ops.sh
 ```
 
-> 说明：`CAPTURE_MIN_SEQ_LEN=7000` 会跳过服务 warmup 和前序小 chunk，只在长序列末尾 prefill chunk + 随后几步 `TARGET_VERIFY`（走 `MC2 copy_expert_num=128`）落盘；8 层每步约 180 MB，8 步约 1.4 GB，均写入 `$OUT_ROOT/capture_8layer`。
+> 说明：`CAPTURE_MIN_SEQ_LEN=7000` 会跳过 warmup 和前序 chunk，只在长序列末尾 prefill chunk（`alltoallv` + `zero_experts`）与随后几步 decode（`MC2 copy_expert_num=128`）落盘；8 层每步约 180 MB，均写入 `$OUT_ROOT/capture_8layer`。如需同时验证 NEXTN，传入 `ENABLE_NEXTN=1` 即可。
 
 ### 1.2 终端 B：喂 `#71 (generic)` 崩溃前真实 ~8k 前缀并运行 CPU FP32 逐子模块校验
 
@@ -54,7 +53,7 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 PRED=/mnt/share/hanwlax/workspace/progress/longcat2_0/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
   --pred-jsonl "$PRED" \
   --case-word generic \
   --max-prompt-tokens 8192 \
@@ -62,7 +61,7 @@ python3 scripts/longcat2_950dt/send_long_prompt.py \
   --out "$OUT_ROOT/longcat2_8layer_eager.json"
 
 python3 scripts/longcat2_950dt/verify_cpu_ref.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
   --capture-dir "$OUT_ROOT/capture_8layer" \
   2>&1 | tee "$OUT_ROOT/verify_8layer_cpu_ref.log"
 ```
@@ -72,7 +71,7 @@ python3 scripts/longcat2_950dt/verify_cpu_ref.py \
 停掉 Eager 服务，改用 `GRAPH_MODE=graph` 重启，再用完全相同的命令发同一请求并对比：
 
 ```bash
-NUM_LAYERS=8 GRAPH_MODE=graph ENABLE_NEXTN=1 \
+MODEL_PATH=/mnt/share/weight/LongCat-2.0-FP8-cut GRAPH_MODE=graph ENABLE_NEXTN=0 \
 bash scripts/longcat2_950dt/launch_2layer_ascend_ops.sh
 
 # 另一终端：
@@ -80,7 +79,7 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 PRED=/mnt/share/hanwlax/workspace/progress/longcat2_0/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
   --pred-jsonl "$PRED" \
   --case-word generic \
   --max-prompt-tokens 8192 \
@@ -88,7 +87,7 @@ python3 scripts/longcat2_950dt/send_long_prompt.py \
   --out "$OUT_ROOT/longcat2_8layer_graph.json"
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8 \
+  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
   --compare "$OUT_ROOT/longcat2_8layer_eager.json" "$OUT_ROOT/longcat2_8layer_graph.json"
 ```
 
