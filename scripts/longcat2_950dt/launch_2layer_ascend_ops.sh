@@ -20,6 +20,13 @@ MOE_A2A_BACKEND=${MOE_A2A_BACKEND:-ascend_ops}  # ascend_ops | deepep
 DEEPEP_MODE=${DEEPEP_MODE:-auto}
 CUDA_GRAPH_BS_DECODE=${CUDA_GRAPH_BS_DECODE:-"4 8 16"}
 MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-16}
+if [[ -z "${MEM_FRACTION_STATIC:-}" ]]; then
+    if (( ATTN_DP_SIZE > 1 )); then
+        MEM_FRACTION_STATIC=0.90
+    else
+        MEM_FRACTION_STATIC=0.85
+    fi
+fi
 OUT_ROOT=${OUT_ROOT:-/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify}
 CAPTURE_DIR=${CAPTURE_DIR:-${OUT_ROOT}/capture_8layer}
 CAPTURE_MIN_SEQ_LEN=${CAPTURE_MIN_SEQ_LEN:-7000}
@@ -122,7 +129,7 @@ python3 -m sglang.launch_server \
     --moe-a2a-backend "$MOE_A2A_BACKEND" \
     --disaggregation-mode null \
     --page-size 128 \
-    --mem-fraction-static 0.85 \
+    --mem-fraction-static "$MEM_FRACTION_STATIC" \
     --chunked-prefill-size 4096 \
     --max-running-requests "$MAX_RUNNING_REQUESTS" \
     --disable-radix-cache \
