@@ -64,6 +64,38 @@ grep -F 'layer.output"' "$B/vs_int8.jsonl"
 
 ## 比较和查看
 
+### 单机 GPQA 长前缀 2048 / 4096
+
+在同一工作树更新本分支。沿用单机 TP8/EP8 ascend_ops、attention DP1、关图关 NEXTN 的裁层启动脚本及 `LONGCAT_CAPTURE_SLICES=1`。两份启动脚本设置 `--chunked-prefill-size 4096`，`--max-prefill-tokens` 至少 4096；若已有更大值可保留。实际输入容量必须能容纳 4096 个 token，再生成 1 个 token。启动日志的 `max_req_input_len` 应大于 4096。用以下客户端命令准备一份共用前缀：
+
+```bash
+P=/mnt/share/hanwlax/workspace/progress/longcat2_0
+T=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/scripts/longcat2_950dt
+D="$P/activation_slices/gpqa_generic_2048_4096"
+gp() { python3 "$T/gpqa_long_prefill.py" --work "$D" "$@"; }
+# 若已有原始 ID，运行这一条（整数列表，或含 prompt_ids/input_ids 和可选 output_ids 的 JSON）
+gp prepare --ids /实际路径/gpqa_token_ids.json
+# 若只有预测文本，改用这一条。PRED 是当时 prepare 七题时读取的原始 JSONL
+gp prepare --predictions "$PRED" --manifest "$P/gpqa_replay/serven.json" \
+    --case generic --tokenizer /mnt/share/weight/LongCat-2.0-FP8-cut
+```
+
+两种 prepare 任选其一。文本模式按 manifest 行号、消息和哈希核对原题，使用本地 tokenizer 的 chat template 和最长前缀所需的回答内容构造固定 ID。若有非空 reasoning_content，使用该字段；否则使用 content。长度不足会报错。重建结果的 SHA256 和来源保存在 `$D/prefix.json`，不将重分词认作原服务发出的逐 token ID。
+
+```bash
+# INT8 服务就绪，依次发 2048 和 4096 两个请求
+gp capture int8
+# 停 INT8，启动 FP8，服务就绪后
+gp capture fp8
+# 在同一客户端 shell 执行，只用 CPU
+set -o pipefail
+gp compare | tee "$D/summary.txt"
+```
+
+四个完整采集目录由 `$D/{int8,fp8}-{2048,4096}.path` 记录；同一实验重试会核验并复用已完成请求。两种长度的完整逐节点筛查在各自 FP8 目录的 `prefill_screen.jsonl`。跨长度摘要 `$D/length_comparison.jsonl` 选取层输入输出、两段 Attention 的输入侧投影、索引槽、Attention 输出以及 MoE 路由和合并边界。先在每个长度内部用 INT8 作参考，再对相同节点、相同 TP 的相对 L2 求百分点差。末 20 行分别是位置 2028–2047 和 4076–4095，内容也不同；该实验筛查长前缀敏感节点。索引槽的集合变化统计仅覆盖保存的前 30 槽。
+
+### 单次采集的数值筛查
+
 用 CPU 对两次完整采集的窗口做首轮偏差筛查：
 
 ```bash

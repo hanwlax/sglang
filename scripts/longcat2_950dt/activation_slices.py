@@ -96,6 +96,7 @@ def capture(args):
             file=sys.stderr,
         )
     print(path)
+    return path
 
 
 def manifests(path):
