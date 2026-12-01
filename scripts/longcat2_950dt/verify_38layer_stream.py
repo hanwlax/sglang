@@ -79,6 +79,36 @@ def _pad_to_pages(x: torch.Tensor, page_size: int) -> Tuple[torch.Tensor, torch.
     return paged, bt
 
 
+def _extract_reply_and_prompt(rec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    """Extract assistant reply text and user/system prompt messages from EvalScope or plain JSONL."""
+    messages = rec.get("messages") or []
+    choices = (rec.get("model_output") or {}).get("choices") or []
+    assistant_msg = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"), {})
+    reply_msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else assistant_msg
+
+    resp = ""
+    if isinstance(reply_msg, dict):
+        # Prefer whichever field is longer / non-empty (GPQA reasoning runs in reasoning_content or content)
+        rc = reply_msg.get("reasoning_content") or ""
+        ct = reply_msg.get("content") or ""
+        resp = rc if len(rc) >= len(ct) else ct
+    if not resp:
+        resp = rec.get("model_response") or rec.get("response") or rec.get("prediction") or ""
+
+    prompt_msgs: List[Dict[str, str]] = []
+    if isinstance(messages, list) and messages:
+        prompt_msgs = [
+            {"role": str(m["role"]), "content": str(m.get("content", ""))}
+            for m in messages
+            if isinstance(m, dict) and m.get("role") != "assistant"
+        ]
+    elif isinstance(rec.get("input"), str):
+        prompt_msgs = [{"role": "user", "content": rec["input"]}]
+    elif isinstance(rec.get("prompt"), str):
+        prompt_msgs = [{"role": "user", "content": rec["prompt"]}]
+    return resp, prompt_msgs
+
+
 def extract_prompt_tokens(
     model_path: Path,
     pred_jsonl: Optional[Path],
@@ -96,35 +126,39 @@ def extract_prompt_tokens(
 
         chosen_text = None
         desc = ""
-        with pred_jsonl.open() as f:
+        target_word_cf = case_word.casefold()
+        with pred_jsonl.open(encoding="utf-8") as f:
             for idx, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
                 rec = json.loads(line)
-                resp = rec.get("model_response") or rec.get("response") or rec.get("prediction") or ""
+                resp, prompt_msgs = _extract_reply_and_prompt(rec)
                 if case_index is not None and idx != case_index:
                     continue
                 m = re.search(r"(\b\S+\b)(?:\s+\1){31,}", resp)
                 if case_index is None:
-                    if not m or m.group(1) != case_word:
+                    if not m or m.group(1).casefold() != target_word_cf:
                         continue
                 prefix = resp[: m.start()] if m else resp
                 words = prefix.split()
                 if backoff_words > 0 and len(words) > backoff_words:
                     prefix = " ".join(words[:-backoff_words])
-                # Prepend original user prompt if available in record
                 prompt_text = ""
-                msgs = rec.get("messages") or rec.get("input") or rec.get("prompt")
-                if isinstance(msgs, str):
-                    prompt_text = msgs + "\n"
-                elif isinstance(msgs, list):
-                    prompt_text = "\n".join(str(x.get("content", "")) for x in msgs if isinstance(x, dict)) + "\n"
+                if prompt_msgs:
+                    try:
+                        prompt_text = tok.apply_chat_template(
+                            prompt_msgs, tokenize=False, add_generation_prompt=True
+                        )
+                    except Exception:
+                        prompt_text = "\n".join(m["content"] for m in prompt_msgs) + "\n"
                 chosen_text = prompt_text + prefix
                 desc = f"pred #{idx} word={m.group(1) if m else 'none'} prefix_words={len(prefix.split())}"
                 break
         if chosen_text is None:
             raise ValueError(f"Could not locate case_word={case_word!r} / case_index={case_index} in {pred_jsonl}")
-        ids = tok.encode(chosen_text, add_special_tokens=True)
+        ids = tok.encode(chosen_text, add_special_tokens=False)
         if len(ids) > max_tokens:
-            ids = ids[-max_tokens:]
+            ids = ids[:max_tokens]
         return torch.tensor(ids, dtype=torch.int32), desc
 
     # Fallback deterministic long prompt if no prediction file supplied
