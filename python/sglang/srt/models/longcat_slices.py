@@ -14,6 +14,7 @@ import torch
 ROOT = Path("/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices")
 ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
 GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
+ROUTE_DETAIL = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_ROUTE_DETAIL") == "1"
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
@@ -46,7 +47,8 @@ class GraphSlices:
             return
         key = f"L{self.layer}_{stage}"
         self.buffers["shapes"][key] = list(value.shape)
-        self.buffers["matrices"][key] = value.detach()[0].reshape(-1)[:30].clone()
+        cols = value.shape[-1] if stage == "moe.selection_scores" else 30
+        self.buffers["matrices"][key] = value.detach()[0].reshape(-1)[:cols].clone()
 
 
 def decode_path(fb):
@@ -128,6 +130,11 @@ def after_graph_replay(func):
                     "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
                 }
                 tmp = target.with_suffix(".tmp")
+                if "mc2" in buf:
+                    data["mc2"] = {
+                        k: v.cpu() if isinstance(v, torch.Tensor) else v
+                        for k, v in buf["mc2"].items()
+                    }
                 torch.save(data, tmp)
                 tmp.replace(target)
         return result
@@ -177,8 +184,9 @@ class Capture:
         self.stages[key] = {"shape": shape, "rows": rows}
         if not rows:
             return
+        cols = shape[-1] if stage == "moe.selection_scores" else 30
         window = value.detach()[low - start : high - start].reshape(len(rows), -1)[
-            :, :30
+            :, :cols
         ]
         matrix = window.to(
             device="cpu", copy=True, memory_format=torch.contiguous_format

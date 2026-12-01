@@ -96,12 +96,12 @@ def verify(path, label, history):
     return ranks, info, emitted
 
 
-def capture(args, ids, work):
+def capture(args, ids, work, lengths=LENGTHS):
     base = args.url.rstrip("/")
     with urlopen(base + "/server_info", timeout=30) as resp:
         info = json.load(resp)
     service(info, args.label)
-    for n in LENGTHS:
+    for n in lengths:
         mark = work / f"{args.label}-{n}.path"
         if mark.exists():
             old = Path(mark.read_text().strip())

@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import AscendOpsConfig, DispatcherOutputDtype
+from sglang.srt.models import longcat_slices as slices
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 
@@ -297,6 +298,24 @@ class AscendOpsDispatcher(BaseDispatcher):
 
         expand_scales = None
 
+        if slices.ROUTE_DETAIL:
+            cap = slices.ACTIVE.get()
+            if isinstance(cap, slices.GraphSlices) and cap.layer == 4:
+                # Keep the actual expert-group order. Only the valid counted
+                # prefix is consumed offline. Never index padded rows on device.
+                cap.buffers["mc2"] = {
+                    "ep": self.ep_rank,
+                    "ffn": self.num_experts,
+                    "copies": self.copy_expert_num,
+                    "counts": expert_token_nums.detach().clone(),
+                    "input": hidden_states[:, :128].detach().clone(),
+                    "expanded": expand_x[:, :128].detach().clone(),
+                    "ids": topk_ids.detach().clone(),
+                    "mask": None
+                    if x_active_mask is None
+                    else x_active_mask.detach().clone(),
+                }
+
         state = _MC2State(
             num_tokens=num_tokens,
             assist_info_for_combine=assist_info_for_combine,
@@ -361,6 +380,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, state: _MC2State
     ) -> torch.Tensor:
         """Run ``npu_moe_distribute_combine_v2`` for the batch dispatched last."""
+        if slices.ROUTE_DETAIL:
+            cap = slices.ACTIVE.get()
+            if isinstance(cap, slices.GraphSlices) and cap.layer == 4:
+                cap.buffers["mc2"]["w2"] = hidden_states[:, :30].detach().clone()
         copy_args = (
             {"copy_expert_num": self.copy_expert_num, "ori_x": state.copy_expert_input}
             if state.copy_expert_input is not None

@@ -42,6 +42,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
+from sglang.srt.models import longcat_slices as _lc_slices
 from sglang.srt.eplb import expert_location_dispatch
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import (
@@ -1083,6 +1084,10 @@ def fused_topk_torch_native(
         scores_for_choice = scores.view(
             -1, n_routed_experts
         ) + correction_bias.unsqueeze(0)
+        if _lc_slices.ROUTE_DETAIL:
+            cap = _lc_slices.ACTIVE.get()
+            if cap is not None and cap.layer in (3, 4):
+                cap.save("moe.selection_scores", scores_for_choice)
         topk_ids = torch.topk(scores_for_choice, k=topk, dim=-1, sorted=False)[1]
         topk_weights = scores.gather(1, topk_ids)
     else:
