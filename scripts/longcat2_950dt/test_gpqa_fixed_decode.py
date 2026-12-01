@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -41,7 +42,6 @@ class FixedDecodeTest(unittest.TestCase):
                 body = json.loads(request.data)
                 pos = len(body["input_ids"])
                 self.assertEqual(body["input_ids"], ids[:pos])
-                path = root / body["rid"]
                 token = ids[pos]
                 fb = NS(
                     rids=[body["rid"]],
@@ -49,10 +49,29 @@ class FixedDecodeTest(unittest.TestCase):
                     forward_mode=NS(name="DECODE"),
                 )
                 for rank in range(8):
-                    probe.prepare_fixed_token(
-                        path, fb, torch.tensor(ids[:pos]), torch.arange(pos), rank
+                    # The eager model sees its own batch view. The outer sampler
+                    # only receives the output and never sees mutations to this view.
+                    eager_fb = copy(fb)
+                    eager_fb.forward_mode = NS(name="EXTEND")
+                    original = torch.zeros(1, 91)
+                    original[0, 5] = 1
+                    out = NS(
+                        next_token_logits=original, next_token_logits_vocab_shard=None
                     )
-                    self.assertEqual(fb.longcat_slice_first_token, token)
+                    probe.force_prefill_token(
+                        out, eager_fb, torch.tensor(ids[:pos]), torch.arange(pos), rank
+                    )
+                    first = out.next_token_logits.argmax(dim=-1).item()
+                    self.assertEqual(first, token)
+                    self.assertEqual(original.argmax().item(), 5)
+                    successor = NS(
+                        next_token_logits=original, next_token_logits_vocab_shard=None
+                    )
+                    probe.force_prefill_token(
+                        successor, fb, torch.tensor([first]), torch.tensor([pos]), rank
+                    )
+                    second = successor.next_token_logits.argmax().item()
+                    self.assertEqual(second, 5)
                     buf = {}
                     cap = probe.GraphSlices(buf, NS(tp_rank=rank), 8, 4)
                     x = torch.arange(4 * 40).float().reshape(4, 40)
@@ -66,14 +85,14 @@ class FixedDecodeTest(unittest.TestCase):
                             buf["matrices"]["L0_attn0.local_output"], torch.arange(30)
                         )
                     )
-                    buf["observed"] = [torch.tensor(v) for v in (token, pos, pos + 1)]
+                    buf["observed"] = [torch.tensor(v) for v in (first, pos, pos + 1)]
                     backend = NS(
                         _decode_runner=NS(raw_bs=1, bs=4),
                         _longcat_slices={"bucket": buf},
                     )
                     replay = probe.after_graph_replay(lambda *args, **kwargs: "result")
                     self.assertEqual(replay(backend, "bucket", fb), "result")
-                return io.BytesIO(json.dumps({"output_ids": [token, 5]}).encode())
+                return io.BytesIO(json.dumps({"output_ids": [first, second]}).encode())
 
             with (
                 patch.object(probe, "GRAPH_DECODE", True),
@@ -106,11 +125,19 @@ class FixedDecodeTest(unittest.TestCase):
 
     def test_partial_prefill_does_not_force(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td)
+            rid = "lcdecode-int8-123456789abc"
+            path = Path(td) / rid
+            path.mkdir()
             (path / "request.json").write_text('{"input_ids":[1,2,3]}')
             (path / "target.json").write_text('{"token":9}')
-            fb = NS(seq_lens=torch.tensor([3]))
-            probe.prepare_fixed_token(
-                path, fb, torch.tensor([2, 3]), torch.tensor([1, 2]), 0
+            fb = NS(
+                rids=[rid], seq_lens=torch.tensor([3]), forward_mode=NS(name="EXTEND")
             )
-            self.assertFalse(hasattr(fb, "longcat_slice_first_token"))
+            original = torch.zeros(1, 10)
+            out = NS(next_token_logits=original, next_token_logits_vocab_shard=None)
+            with patch.object(probe, "ROOT", Path(td)):
+                probe.force_prefill_token(
+                    out, fb, torch.tensor([2, 3]), torch.tensor([1, 2]), 0
+                )
+            self.assertIs(out.next_token_logits, original)
+            self.assertFalse((path / "PREFILL_TP0.json").exists())

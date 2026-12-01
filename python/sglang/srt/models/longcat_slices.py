@@ -58,7 +58,12 @@ def decode_path(fb):
     return None
 
 
-def prepare_fixed_token(path, fb, input_ids, positions, rank):
+def force_prefill_token(output, fb, input_ids, positions, rank):
+    if fb.forward_mode.name != "EXTEND":
+        return
+    path = decode_path(fb)
+    if path is None:
+        return
     body = json.loads((path / "request.json").read_text())
     ids = body["input_ids"]
     pos = len(ids)
@@ -69,7 +74,22 @@ def prepare_fixed_token(path, fb, input_ids, positions, rank):
         or positions[:pos].tolist() != list(range(pos))
     ):
         return
-    fb.longcat_slice_first_token = token
+    # The sampler consumes this output with the scheduler's original batch,
+    # whereas the eager forward runs with a separate batch view. Constrain
+    # the single diagnostic row on the object that actually crosses the boundary.
+    logits = output.next_token_logits
+    if (
+        output.next_token_logits_vocab_shard is not None
+        or logits is None
+        or logits.ndim != 2
+        or logits.shape[0] == 0
+        or not 0 <= token < logits.shape[1]
+    ):
+        return
+    forced_logits = logits.clone()
+    forced_logits[0].fill_(float("-inf"))
+    forced_logits[0, token] = 0
+    output.next_token_logits = forced_logits
     (path / f"PREFILL_TP{rank}.json").write_text(
         json.dumps({"prefix_hash": digest(ids), "position": pos, "forced": token})
     )
@@ -323,13 +343,6 @@ def trace_forward(func):
                 stack.callback(ACTIVE.reset, ACTIVE.set(cap))
                 Capture.hooks(cap, model, stack)
                 return func(model, input_ids, positions, forward_batch, *args, **kwargs)
-        if GRAPH_DECODE and mode == "EXTEND":
-            path = decode_path(forward_batch)
-            if path is not None:
-                prepare_fixed_token(
-                    path, forward_batch, input_ids, positions, get_parallel().tp_rank
-                )
-
         rids = forward_batch.rids or []
         if (
             len(rids) != 1

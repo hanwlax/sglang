@@ -799,9 +799,14 @@ class LongcatFlashForCausalLM(nn.Module):
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
 
-        return self.logits_processor(
+        output = self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+        if slices.GRAPH_DECODE:
+            slices.force_prefill_token(
+                output, forward_batch, input_ids, positions, get_parallel().tp_rank
+            )
+        return output
 
     def post_load_weights(self, weight_names=None):
         # Perform post-processing after loading weights
