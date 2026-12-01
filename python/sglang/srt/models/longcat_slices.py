@@ -13,11 +13,106 @@ import torch
 
 ROOT = Path("/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices")
 ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
+GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
+RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
 
 def digest(ids):
     return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
+class GraphSlices:
+    """The clone ops run on each replay. Only row zero belongs to the sole request."""
+
+    def __init__(self, buffers, parallel, layers, physical_rows):
+        self.buffers = buffers
+        self.tp = parallel.tp_rank
+        self.layers = layers
+        self.physical_rows = physical_rows
+        self.layer = 0
+        buffers.update(tp=self.tp, layers=layers, matrices={}, shapes={})
+
+    def save(self, stage, value):
+        if value is None or not value.shape[0] or stage.endswith("index_slots"):
+            return
+        # TP0 owns the first logical row in both replicated and split layouts.
+        # On other ranks only retain complete token-major attention matrices.
+        if self.tp and (
+            not stage.startswith(("attn0.", "attn1.", "self_attn."))
+            or value.shape[0] != self.physical_rows
+            or stage.endswith("residual")
+        ):
+            return
+        key = f"L{self.layer}_{stage}"
+        self.buffers["shapes"][key] = list(value.shape)
+        self.buffers["matrices"][key] = value.detach()[0].reshape(-1)[:30].clone()
+
+
+def decode_path(fb):
+    rids = fb.rids or []
+    if len(rids) == 1 and re.fullmatch(r"lcdecode-(int8|fp8)-[0-9a-f]{12}", rids[0]):
+        path = ROOT / rids[0]
+        if (path / "request.json").is_file():
+            return path
+    return None
+
+
+def prepare_fixed_token(path, fb, input_ids, positions, rank):
+    body = json.loads((path / "request.json").read_text())
+    ids = body["input_ids"]
+    pos = len(ids)
+    token = json.loads((path / "target.json").read_text())["token"]
+    if (
+        fb.seq_lens.reshape(-1)[0].item() != pos
+        or input_ids[:pos].tolist() != ids
+        or positions[:pos].tolist() != list(range(pos))
+    ):
+        return
+    fb.longcat_slice_first_token = token
+    (path / f"PREFILL_TP{rank}.json").write_text(
+        json.dumps({"prefix_hash": digest(ids), "position": pos, "forced": token})
+    )
+
+
+def after_graph_replay(func):
+    if not GRAPH_DECODE:
+        return func
+
+    @wraps(func)
+    def wrapped(backend, shape_key, static_forward_batch, **kwargs):
+        result = func(backend, shape_key, static_forward_batch, **kwargs)
+        fb = static_forward_batch
+        path = decode_path(fb) if fb.forward_mode.name == "DECODE" else None
+        if path is not None and backend._decode_runner.raw_bs == 1:
+            buf = backend._longcat_slices.get(shape_key, {})
+            if "observed" in buf:
+                token, position, seq_len = [int(t.item()) for t in buf["observed"]]
+                rank = buf["tp"]
+                # Overlap scheduling may run ahead of HTTP completion.
+                # Preserve the first replay even if another step is launched.
+                target = path / f"decode_TP{rank}.pt"
+                if target.exists():
+                    return result
+                data = {
+                    "mode": "DECODE",
+                    "graph_replay": True,
+                    "tp": rank,
+                    "layers": buf["layers"],
+                    "graph_bs": backend._decode_runner.bs,
+                    "attention_variant": getattr(shape_key, "attention_variant", None),
+                    "position": position,
+                    "token": token,
+                    "seq_len": seq_len,
+                    "shapes": buf["shapes"],
+                    "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
+                }
+                tmp = target.with_suffix(".tmp")
+                torch.save(data, tmp)
+                tmp.replace(target)
+        return result
+
+    return wrapped
 
 
 class Capture:
@@ -213,6 +308,27 @@ def trace_forward(func):
     @wraps(func)
     def wrapped(model, input_ids, positions, forward_batch, *args, **kwargs):
         from sglang.srt.runtime_context import get_parallel
+
+        buffers = RECORDING.get()
+        mode = forward_batch.forward_mode.name
+        if buffers is not None and mode == "DECODE":
+            cap = GraphSlices(
+                buffers, get_parallel(), len(model.layers), input_ids.numel()
+            )
+            buffers["observed"] = tuple(
+                x.reshape(-1)[0].clone()
+                for x in (input_ids, positions, forward_batch.seq_lens)
+            )
+            with ExitStack() as stack:
+                stack.callback(ACTIVE.reset, ACTIVE.set(cap))
+                Capture.hooks(cap, model, stack)
+                return func(model, input_ids, positions, forward_batch, *args, **kwargs)
+        if GRAPH_DECODE and mode == "EXTEND":
+            path = decode_path(forward_batch)
+            if path is not None:
+                prepare_fixed_token(
+                    path, forward_batch, input_ids, positions, get_parallel().tp_rank
+                )
 
         rids = forward_batch.rids or []
         if (

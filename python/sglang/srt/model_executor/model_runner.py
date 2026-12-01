@@ -2275,6 +2275,12 @@ class ModelRunner:
                     else {}
                 ),
             )
+        # A verified, tagged LongCat diagnostic prefill supplies one teacher token.
+        # Publish it before observers and n-gram state consume the sampled IDs.
+        if (
+            forced := getattr(forward_batch, "longcat_slice_first_token", None)
+        ) is not None:
+            next_token_ids = next_token_ids.new_full(next_token_ids.shape, forced)
         if observer_state is not None:
             logits_output.auxiliary_device_output = observer.after_sample(
                 observer_state,

@@ -117,3 +117,33 @@ python3 "$T/view_matrix.py" --root "$B" --label FP8 --port 8766
 ```
 
 若某节点有突增，先查路由一致性，再对该点扩大行、列或 head 覆盖及做实际输入的独立算子参考。两种权重之间的相对差异本身不能判定一方算错。
+
+## 单机 8 层 GPQA 固定位置 decode（NPU 图回放）
+
+两份启动脚本保留现有 decode 图、图 batch 档位、TP8/EP8、attention DP1、BF16 KV、ascend_ops、关 NEXTN。保留上轮 eager prefill、chunk 4096 和至少容纳 4097 token 的容量。在实际启动 Python 之前导出以下环境变量，更新分支后顺序重启 INT8、FP8 服务。
+
+```bash
+cd /mnt/share/hanwlax/workspace/sglang-ascend-ops-slices
+git switch longcat2.0-ascend-ops-activation-slices
+git pull --ff-only origin longcat2.0-ascend-ops-activation-slices
+export SGLANG_SOURCE_ROOT="$PWD"
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+export LONGCAT_CAPTURE_SLICES=1 LONGCAT_CAPTURE_DECODE_GRAPH=1
+```
+
+这是诊断图。捕获时记录设备端切片和层输出快照，回放后将第一个真实请求行的前 30 个通道写到 CPU。独占服务并串行发送。环境变量须传入实际 worker；恢复常规服务时移除诊断开关并重启。
+
+```bash
+P=/mnt/share/hanwlax/workspace/progress/longcat2_0
+T=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/scripts/longcat2_950dt
+D="$P/activation_slices/gpqa_generic_2048_4096"
+set -o pipefail
+python3 "$T/gpqa_fixed_decode.py" --work "$D" capture int8 | tee "$D/int8.decode.log"
+# 切换到带同样诊断开关的 FP8 服务后
+python3 "$T/gpqa_fixed_decode.py" --work "$D" capture fp8 | tee "$D/fp8.decode.log"
+python3 "$T/gpqa_fixed_decode.py" --work "$D" compare | tee "$D/decode.compare.log"
+```
+
+每个位置只发一个请求。已有 prefix.json 提供真实 GPQA ID 序列，prefill 输入前 2047 或 4095 个 ID，下一步固定为文件中下标 2047 或 4095 的 ID。图内直接采样确认输入 token、位置和 KV 序列长度。客户端要求 8 个 rank 都有该图回放记录，并核对 API 返回的两个 ID。第二个 ID 是模型自然产生的后继。每种权重共两条请求。
+
+路径索引在 `$D/fixed_decode/{int8,fp8}-{2048,4096}.path`。每个目录保存请求、目标 token、响应、每个 rank 的 `PREFILL_TP*.json` 与 `decode_TP*.pt`。PT 中的 `matrices` 按节点名索引。报告 `$D/fixed_decode/decode_comparison.jsonl` 按位置、节点、TP 输出 INT8 基准 RMS、误差 RMS、relative L2、最大绝对差和非有限值计数。TP0 记录层边界、注意力和 MoE 等节点，其余 TP 采集 token 行布局明确的 Attention 节点。路由保持自然选择，路由权重按共有专家 ID 对齐。MC2 内部专家缓冲区需要单独的行映射。

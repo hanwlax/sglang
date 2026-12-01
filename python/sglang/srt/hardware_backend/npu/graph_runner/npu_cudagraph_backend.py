@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import numpy as np
 import torch
-
 from sglang.srt.configs.model_config import is_deepseek_dsa, is_deepseek_v4
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -34,6 +33,7 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
 )
+from sglang.srt.models import longcat_slices
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -61,6 +61,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
+        self._longcat_slices = {}
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
@@ -441,7 +442,16 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
                 auto_dispatch_capture=True,
             ),
         ):
-            out = forward_fn()
+            if longcat_slices.GRAPH_DECODE:
+                buffers = {}
+                recording = longcat_slices.RECORDING.set(buffers)
+                try:
+                    out = forward_fn()
+                finally:
+                    longcat_slices.RECORDING.reset(recording)
+                self._longcat_slices[shape_key] = buffers
+            else:
+                out = forward_fn()
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
@@ -453,6 +463,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
     def replay_session(self):
         yield
 
+    @longcat_slices.after_graph_replay
     def replay(
         self,
         shape_key: ShapeKey,
@@ -590,6 +601,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._longcat_slices.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

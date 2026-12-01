@@ -253,6 +253,8 @@ class AscendRunnerCore(MoeRunnerCore):
         w13_kernel = self.config.layer.w13_kernel
 
         cap = slices.ACTIVE.get() if slices.ENABLED else None
+        if isinstance(cap, slices.GraphSlices):
+            cap = None  # MC2 expert buffers are not in logical token order.
         if cap is not None:
             state = running_state["ascend_ops_forward_state"]
             groups = cap.expert_map(state, self.config)

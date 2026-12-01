@@ -43,30 +43,7 @@ def capture(args):
     with urlopen(base + "/server_info", timeout=30) as resp:
         info = json.load(resp)
     (path / "server.json").write_text(json.dumps(info, indent=2))
-    if (
-        info.get("moe_a2a_backend") != "ascend_ops"
-        or info.get("attn_dp_size") != 1
-        or info.get("tp_size") != args.tp
-        or info.get("tp_size") != info.get("ep_size")
-        or info.get("pp_size") != 1
-        or info.get("dcp_size", 1) != 1
-        or info.get("attn_cp_size", 1) != 1
-        or info.get("nnodes") != 1
-        or info.get("speculative_algorithm") is not None
-    ):
-        raise ValueError(
-            "capture expects one node, TP=EP, attention DP/CP/DCP/PP=1, ascend_ops, NEXTN off"
-        )
-    quant = info.get("quantization")
-    if quant is None:
-        quant = read(Path(info["model_path"]) / "config.json")["quantization_config"][
-            "quant_method"
-        ]
-    if (
-        quant.replace("_", "-")
-        != {"int8": "compressed-tensors", "fp8": "fp8"}[args.label]
-    ):
-        raise ValueError(f"{args.label} does not match loaded quantization {quant}")
+    validate_service(info, args.label, args.tp)
     print(
         f"RID {rid}  rows={len(ids) - 20}..{len(ids) - 1}  {path}",
         file=sys.stderr,
@@ -97,6 +74,30 @@ def capture(args):
         )
     print(path)
     return path
+
+
+def validate_service(info, label, tp):
+    if (
+        info.get("moe_a2a_backend") != "ascend_ops"
+        or info.get("attn_dp_size") != 1
+        or info.get("tp_size") != tp
+        or info.get("tp_size") != info.get("ep_size")
+        or info.get("pp_size") != 1
+        or info.get("dcp_size", 1) != 1
+        or info.get("attn_cp_size", 1) != 1
+        or info.get("nnodes") != 1
+        or info.get("speculative_algorithm") is not None
+    ):
+        raise ValueError(
+            "capture expects one node, TP=EP, attention DP/CP/DCP/PP=1, ascend_ops, NEXTN off"
+        )
+    quant = info.get("quantization")
+    if quant is None:
+        quant = read(Path(info["model_path"]) / "config.json")["quantization_config"][
+            "quant_method"
+        ]
+    if quant.replace("_", "-") != {"int8": "compressed-tensors", "fp8": "fp8"}[label]:
+        raise ValueError(f"{label} does not match loaded quantization {quant}")
 
 
 def manifests(path):
