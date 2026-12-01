@@ -15,6 +15,9 @@ OVERRIDE_NUM_LAYERS=${OVERRIDE_NUM_LAYERS:-}
 HTTP_PORT=${HTTP_PORT:-10086}
 GRAPH_MODE=${GRAPH_MODE:-eager}        # eager (captures all submodules) | graph (ACLGraph parity)
 ENABLE_NEXTN=${ENABLE_NEXTN:-0}        # 0 (plain decode, still runs MC2 copy experts) | 1 (NEXTN)
+ATTN_DP_SIZE=${ATTN_DP_SIZE:-1}        # 1 | 2 (test idle-DP / DP-attention path)
+MOE_A2A_BACKEND=${MOE_A2A_BACKEND:-ascend_ops}  # ascend_ops | deepep
+DEEPEP_MODE=${DEEPEP_MODE:-auto}
 CUDA_GRAPH_BS_DECODE=${CUDA_GRAPH_BS_DECODE:-"4 8 16"}
 MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-16}
 OUT_ROOT=${OUT_ROOT:-/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify}
@@ -89,10 +92,16 @@ if [[ "$ENABLE_NEXTN" == "1" ]]; then
     )
 fi
 
-LOG_FILE="${OUT_ROOT}/serve_8layer_${GRAPH_MODE}_$(date +%Y%m%d%H%M%S).log"
+if [[ "$MOE_A2A_BACKEND" == "ascend_ops" ]]; then
+    EXTRA_ARGS+=(--moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}')
+elif [[ "$MOE_A2A_BACKEND" == "deepep" ]]; then
+    EXTRA_ARGS+=(--deepep-mode "$DEEPEP_MODE")
+fi
 
-printf '[LongCat-2.0 1-node CPU-verify] model=%s graph=%s nextn=%s requant=%s capture_dir=%s log=%s\n' \
-    "$MODEL_PATH" "$GRAPH_MODE" "$ENABLE_NEXTN" "$SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8" \
+LOG_FILE="${OUT_ROOT}/serve_8layer_${GRAPH_MODE}_dp${ATTN_DP_SIZE}_${MOE_A2A_BACKEND}_$(date +%Y%m%d%H%M%S).log"
+
+printf '[LongCat-2.0 1-node CPU-verify] model=%s graph=%s nextn=%s dp=%s a2a=%s requant=%s capture_dir=%s log=%s\n' \
+    "$MODEL_PATH" "$GRAPH_MODE" "$ENABLE_NEXTN" "$ATTN_DP_SIZE" "$MOE_A2A_BACKEND" "$SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8" \
     "${SGLANG_LONGCAT_CPU_VERIFY_DIR:-<off>}" "$LOG_FILE"
 
 python3 -m sglang.launch_server \
@@ -107,11 +116,10 @@ python3 -m sglang.launch_server \
     --dtype bfloat16 \
     --kv-cache-dtype bf16 \
     --tp-size 8 \
-    --attn-dp-size 1 \
+    --attn-dp-size "$ATTN_DP_SIZE" \
     --enable-dp-lm-head \
     --ep-size 8 \
-    --moe-a2a-backend ascend_ops \
-    --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
+    --moe-a2a-backend "$MOE_A2A_BACKEND" \
     --disaggregation-mode null \
     --page-size 128 \
     --mem-fraction-static 0.85 \
