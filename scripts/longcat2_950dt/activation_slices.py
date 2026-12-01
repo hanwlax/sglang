@@ -179,10 +179,9 @@ def metrics(a, b):
     )
 
 
-def compare(args):
+def comparison_rows(left, right):
     import torch
 
-    left, right = args.int8, args.fp8
     if not left.name.startswith("lcslice-int8-") or not right.name.startswith(
         "lcslice-fp8-"
     ):
@@ -209,20 +208,12 @@ def compare(args):
         for key in sorted(ls.keys() | rs.keys()):
             result = {"tp": rank, "node": key}
             if key not in ls or key not in rs:
-                print(
-                    json.dumps(
-                        dict(**result, status="only_INT8" if key in ls else "only_FP8")
-                    )
-                )
+                yield dict(**result, status="only_INT8" if key in ls else "only_FP8")
                 continue
             expert = re.search(r"_moe\.expert\d+\.", key)
             ga, gb = ls[key], rs[key]
             if ga["shape"][1:] != gb["shape"][1:] or (not expert and ga != gb):
-                print(
-                    json.dumps(
-                        dict(**result, status="layout_mismatch", int8=ga, fp8=gb)
-                    )
-                )
+                yield dict(**result, status="layout_mismatch", int8=ga, fp8=gb)
                 continue
             rows = sorted(set(ga["rows"]) & set(gb["rows"]))
             if not rows and not ga["rows"] and not gb["rows"]:
@@ -233,7 +224,7 @@ def compare(args):
                 fp8_rows=len(gb["rows"]),
             )
             if not rows:
-                print(json.dumps(dict(**result, status="no_common_rows")))
+                yield dict(**result, status="no_common_rows")
                 continue
 
             def load(path, name, desc, *, rank=rank, rows=rows):
@@ -256,15 +247,16 @@ def compare(args):
             # Some Torch builds lack FP8 indexing on CPU.
             a, b = load(left, key, ga), load(right, key, gb)
             if key.endswith(("route_ids", "dispatch_ids", "index_slots")):
-                overlap = [
-                    len({i for i in x if i >= 0} & {i for i in y if i >= 0})
+                sets = [
+                    ({i for i in x if i >= 0}, {i for i in y if i >= 0})
                     for x, y in zip(a.tolist(), b.tolist())
                 ]
                 result.update(
                     unequal_slots=int((a != b).sum()),
                     slots=a.numel(),
                     equal_rows=int((a == b).all(dim=1).sum()),
-                    common_distinct_ids=overlap,
+                    equal_id_sets=sum(x == y for x, y in sets),
+                    common_distinct_ids=[len(x & y) for x, y in sets],
                 )
             elif key.endswith("moe.route_weights"):
                 ids = key.replace("route_weights", "route_ids")
@@ -286,7 +278,12 @@ def compare(args):
                 )
             else:
                 result.update(metrics(a, b))
-            print(json.dumps(result, allow_nan=False))
+            yield result
+
+
+def compare(args):
+    for row in comparison_rows(args.int8, args.fp8):
+        print(json.dumps(row, allow_nan=False))
 
 
 def main():

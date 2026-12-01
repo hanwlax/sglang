@@ -64,6 +64,14 @@ grep -F 'layer.output"' "$B/vs_int8.jsonl"
 
 ## 比较和查看
 
+用 CPU 对两次完整采集的窗口做首轮偏差筛查：
+
+```bash
+python3 "$T/screen_prefill.py" "$A" "$B" | tee "$B/prefill_screen.txt"
+```
+
+默认在误差 RMS 大于 `1e-5 + 0.10 × INT8窗口RMS` 时标 RMS，最大绝对误差大于 `1e-5 + 1.0 × INT8窗口RMS` 时标 PEAK；任一侧出现非有限值标 NONFINITE。阈值是排查起点，可用 `--atol`、`--rtol`、`--peak-rtol` 调整。终端逐层显示完整层输出中最值得检查的 TP 窗口、自然路由中集合变化和槽位变化行数最多占比的 TP，以及最早命中 block 的节点。FIRST_FLAGGED_BLOCK 包含层输入和内部分支，需结合各节点的输入解释；只表示采样窗口越过阈值。REPORT 指向 FP8 目录下的 `prefill_screen.jsonl`，逐节点、逐 TP 保留原始尺度、误差、可比行数和覆盖状态。没有共同专家行、布局不符、只有一侧存在或量化编码等情况不会计作数值通过。
+
 每项最多 20×30，以源位置和同一 TP rank 的本地特征列为坐标。大于二维的张量将后续维度按原顺序展平。20 行按整条请求的位置计算，TP 行分片仅保留交集。列也是局部窗口；一个 head 或专家切片中的前 30 列不能代表所有 head 或通道。
 
 `vs_int8.jsonl` 输出 INT8 窗口 RMS、FP8 RMS、误差 RMS、最大绝对误差、该处两方实际值和 `relative_l2 = ||FP8-INT8||₂ / ||INT8||₂`。INT8 窗口范数为零时该比值为 null。nonfinite 单列计数，误差指标仅基于双方都有限的元素。每行是一对物理上可对齐的 rank/节点窗口，缺失、布局不同及无共同专家行会有状态项。专家仅比同 token 同专家；路由权重按全局专家匹配。索引槽位置比较和不可直接数值比较的量化编码另列。对称 INT8 单 token 单浮点 scale 可用时，专家输入及激活另存 dequantized 窗口，对应的 BF16/FP16 实值也使用同名节点。scale 布局不同应按实际量化约定另行解码。

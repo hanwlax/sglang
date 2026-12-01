@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import activation_slices as cli
+import screen_prefill
 import torch
 from view_matrix import Matrices
 
@@ -151,6 +152,25 @@ class ActivationSlicesTest(unittest.TestCase):
         )
         self.assertEqual(rows["L0_moe.route_weights"]["relative_l2"], 0)
         self.assertEqual(rows["L0_moe.route_ids"]["unequal_slots"], 40)
+        self.assertEqual(rows["L0_moe.route_ids"]["equal_id_sets"], 20)
+        left, right = self.root / "lcslice-int8-test", self.root / "lcslice-fp8-test"
+        options = NS(int8=left, fp8=right, rtol=0.02, peak_rtol=1, atol=1e-5, top=3)
+        with redirect_stdout(io.StringIO()) as summary:
+            screen_prefill.screen(options)
+        self.assertIn("FIRST_FLAGGED_BLOCK 0", summary.getvalue())
+        self.assertIn("changed_sets=0/20", summary.getvalue())
+        records = [
+            json.loads(line)
+            for line in (right / "prefill_screen.jsonl").read_text().splitlines()
+        ]
+        record = next(r for r in records if r["node"] == "L0_layer.output")
+        self.assertEqual(record["flags"], ["RMS"])
+        self.assertEqual(screen_prefill.assess(record, 0.1, 1, 1e-5)[0], [])
+        record.update(base_rms=0.0, rms_error=1e-6, max_abs=2e-4)
+        self.assertEqual(screen_prefill.assess(record, 0.1, 1, 1e-5)[0], ["PEAK"])
+        record.update(nonfinite=1, elements=1)
+        del record["base_rms"]
+        self.assertEqual(screen_prefill.assess(record, 0.1, 1, 1e-5)[0], ["NONFINITE"])
         self.assertIsNone(cli.metrics(torch.zeros(1), torch.ones(1))["relative_l2"])
 
 
