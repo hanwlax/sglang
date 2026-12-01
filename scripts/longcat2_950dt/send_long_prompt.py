@@ -21,7 +21,7 @@ from verify_38layer_stream import extract_prompt_tokens  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:10086/generate")
-    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--model-path", type=Path, default=None)
     parser.add_argument("--pred-jsonl", type=Path, default=None)
     parser.add_argument("--case-word", default="generic")
     parser.add_argument("--case-index", type=int, default=None)
@@ -37,13 +37,29 @@ def main() -> int:
         b = json.loads(args.compare[1].read_text())
         ids_a = a.get("output_ids", [])
         ids_b = b.get("output_ids", [])
-        print(f"A ({args.compare[0].name}): output_ids={ids_a}")
-        print(f"B ({args.compare[1].name}): output_ids={ids_b}")
+        n = min(len(ids_a), len(ids_b))
+        first_diff = next((i for i in range(n) if ids_a[i] != ids_b[i]), None)
+        if first_diff is None and len(ids_a) != len(ids_b):
+            first_diff = n
+        matched = n if first_diff is None else first_diff
         lp_a = a.get("meta_info", {}).get("output_token_logprobs", [])
         lp_b = b.get("meta_info", {}).get("output_token_logprobs", [])
-        diffs = [abs(x[0] - y[0]) for x, y in zip(lp_a, lp_b)]
-        print(f"exact_ids_match={ids_a == ids_b} max_logprob_diff={max(diffs) if diffs else 0.0:.6f}")
+        diffs = [abs(x[0] - y[0]) for x, y in zip(lp_a[:matched], lp_b[:matched])]
+        print(f"A ({args.compare[0].name}): len={len(ids_a)} spec_verify_ct={a.get('meta_info', {}).get('spec_verify_ct')} ids={ids_a[:16]}...")
+        print(f"B ({args.compare[1].name}): len={len(ids_b)} spec_verify_ct={b.get('meta_info', {}).get('spec_verify_ct')} ids={ids_b[:16]}...")
+        print(
+            f"exact_ids_match={ids_a == ids_b} matched_prefix={matched}/{max(len(ids_a), len(ids_b))} "
+            f"first_diff_idx={first_diff} max_prefix_logprob_diff={max(diffs) if diffs else 0.0:.6f}"
+        )
+        if first_diff is not None and first_diff < n:
+            print(
+                f"  at idx {first_diff}: A_id={ids_a[first_diff]} lp={lp_a[first_diff] if first_diff < len(lp_a) else None} | "
+                f"B_id={ids_b[first_diff]} lp={lp_b[first_diff] if first_diff < len(lp_b) else None}"
+            )
         return 0 if ids_a == ids_b else 1
+
+    if args.model_path is None:
+        parser.error("--model-path is required unless --compare is specified")
 
     ids, desc = extract_prompt_tokens(
         args.model_path,

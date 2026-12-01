@@ -15,6 +15,8 @@ OVERRIDE_NUM_LAYERS=${OVERRIDE_NUM_LAYERS:-}
 HTTP_PORT=${HTTP_PORT:-10086}
 GRAPH_MODE=${GRAPH_MODE:-eager}        # eager (captures all submodules) | graph (ACLGraph parity)
 ENABLE_NEXTN=${ENABLE_NEXTN:-0}        # 0 (plain decode, still runs MC2 copy experts) | 1 (NEXTN)
+CUDA_GRAPH_BS_DECODE=${CUDA_GRAPH_BS_DECODE:-"4 8 16"}
+MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-16}
 OUT_ROOT=${OUT_ROOT:-/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify}
 CAPTURE_DIR=${CAPTURE_DIR:-${OUT_ROOT}/capture_8layer}
 CAPTURE_MIN_SEQ_LEN=${CAPTURE_MIN_SEQ_LEN:-7000}
@@ -71,7 +73,8 @@ fi
 if [[ "$GRAPH_MODE" == "eager" ]]; then
     EXTRA_ARGS+=(--disable-cuda-graph)
 else
-    EXTRA_ARGS+=(--cuda-graph-bs-decode 1 2 4 8)
+    read -r -a _CG_BS <<< "$CUDA_GRAPH_BS_DECODE"
+    EXTRA_ARGS+=(--cuda-graph-bs-decode "${_CG_BS[@]}")
 fi
 
 if [[ "$ENABLE_NEXTN" == "1" ]]; then
@@ -113,7 +116,7 @@ python3 -m sglang.launch_server \
     --page-size 128 \
     --mem-fraction-static 0.85 \
     --chunked-prefill-size 4096 \
-    --max-running-requests 2 \
+    --max-running-requests "$MAX_RUNNING_REQUESTS" \
     --disable-radix-cache \
     --watchdog-timeout 9000 \
     --host 0.0.0.0 \

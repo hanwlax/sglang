@@ -749,25 +749,39 @@ def verify_capture_file(
             warn_thresh=warn_thresh,
         )
     if "model.final_norm" in tensors and "lm_head.logits" in tensors:
-        if sample_end == int(meta["num_tokens"]):
+        mode_str = str(meta.get("mode", "")).upper()
+        is_extend_mode = mode_str in ("1", "FORWARDMODE.EXTEND") or "EXTEND" in mode_str
+        npu_logits = tensors["lm_head.logits"].float()
+        fn_t = tensors["model.final_norm"]
+        if not is_extend_mode and sample_end <= npu_logits.shape[0]:
             w_lm = reader.get_raw("lm_head.weight").float()
-            npu_logits = tensors["lm_head.logits"].float()
-            fn_t = tensors["model.final_norm"]
-            # Align last row(s) of final_norm with next_token_logits
-            n_l = npu_logits.shape[0]
-            ref_logits = F.linear(fn_t[-n_l:].float(), w_lm)
-            npu_top1 = npu_logits.argmax(dim=-1).tolist()
+            npu_sub = npu_logits[sample_start:sample_end]
+            ref_logits = F.linear(fn_t.float(), w_lm)
+            npu_top1 = npu_sub.argmax(dim=-1).tolist()
             cpu_top1 = ref_logits.argmax(dim=-1).tolist()
             all_ok &= _print_row(
                 "lm_head.logits",
-                compare_stats(npu_logits, ref_logits),
+                compare_stats(npu_sub, ref_logits),
+                warn_thresh=warn_thresh,
+                extra=f"top1_npu={npu_top1} top1_cpu={cpu_top1}",
+            )
+        elif is_extend_mode and sample_end == int(meta["num_tokens"]):
+            w_lm = reader.get_raw("lm_head.weight").float()
+            n_l = min(npu_logits.shape[0], fn_t.shape[0])
+            ref_logits = F.linear(fn_t[-n_l:].float(), w_lm)
+            npu_top1 = npu_logits[-n_l:].argmax(dim=-1).tolist()
+            cpu_top1 = ref_logits.argmax(dim=-1).tolist()
+            all_ok &= _print_row(
+                "lm_head.logits",
+                compare_stats(npu_logits[-n_l:], ref_logits),
                 warn_thresh=warn_thresh,
                 extra=f"top1_npu={npu_top1} top1_cpu={cpu_top1}",
             )
         else:
             print(
                 f"  [SKIP] lm_head.logits                  "
-                f"(rank {meta.get('rank')} sample {sample_start}..{sample_end} != last token {meta['num_tokens']}; checked on decode steps)"
+                f"(mode={meta.get('mode')} rank {meta.get('rank')} sample {sample_start}..{sample_end} "
+                f"logits_rows={npu_logits.shape[0]})"
             )
 
     return all_ok
