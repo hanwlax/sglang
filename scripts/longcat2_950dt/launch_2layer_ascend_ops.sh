@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-node 8-card Ascend 950DT launcher for truncated (default 2-layer) LongCat-2.0 FP8
+# Single-node 8-card Ascend 950DT launcher for truncated (default 8-layer) LongCat-2.0 FP8
 # using --moe-a2a-backend ascend_ops + optional env-gated activation capture.
 set -eo pipefail
 
@@ -9,13 +9,14 @@ MODEL_PATH=${MODEL_PATH:-/mnt/share/weight/LongCat-2.0-FP8}
 CANN_ENV=${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}
 ATB_ENV=${ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}
 
-NUM_LAYERS=${NUM_LAYERS:-2}
+NUM_LAYERS=${NUM_LAYERS:-8}
 HTTP_PORT=${HTTP_PORT:-10086}
 GRAPH_MODE=${GRAPH_MODE:-eager}        # eager (captures all submodules) | graph (ACLGraph parity)
 ENABLE_NEXTN=${ENABLE_NEXTN:-1}        # 1 (NEXTN + TARGET_VERIFY + MC2 copy experts) | 0
-CAPTURE_DIR=${CAPTURE_DIR:-/tmp/longcat2_cpu_verify_capture}
-CAPTURE_MIN_SEQ_LEN=${CAPTURE_MIN_SEQ_LEN:-2048}
-CAPTURE_MAX_STEPS=${CAPTURE_MAX_STEPS:-12}
+OUT_ROOT=${OUT_ROOT:-/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify}
+CAPTURE_DIR=${CAPTURE_DIR:-${OUT_ROOT}/capture_${NUM_LAYERS}layer}
+CAPTURE_MIN_SEQ_LEN=${CAPTURE_MIN_SEQ_LEN:-7000}
+CAPTURE_MAX_STEPS=${CAPTURE_MAX_STEPS:-8}
 CAPTURE_TAIL_TOKENS=${CAPTURE_TAIL_TOKENS:-4}
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY PYTHONPATH
