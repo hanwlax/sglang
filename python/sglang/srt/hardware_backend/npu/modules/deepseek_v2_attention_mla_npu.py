@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.models import longcat_cpu_verify_capture as _cpu_verify
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -550,6 +551,13 @@ def forward_dsa_prepare_npu(
 
     if backend.uses_dcp_partial_attention(forward_batch):
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
+
+    if _cpu_verify.ENABLED and _cpu_verify.ACTIVE.get() is not None:
+        sub = m.layer_id % 2
+        _cpu_verify.tap(f"attn{sub}.q_lora", q_lora)
+        _cpu_verify.tap(f"attn{sub}.k_nope", k_nope)
+        _cpu_verify.tap(f"attn{sub}.k_pe", k_pe)
+        _cpu_verify.tap(f"attn{sub}.topk_indices", topk_indices)
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
 
