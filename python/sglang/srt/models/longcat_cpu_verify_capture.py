@@ -88,10 +88,13 @@ def _extract_req0_kv_and_oe(forward_batch, num_layers: int) -> Dict[str, Any]:
             if table is not None and req0_idx < table.shape[0]:
                 out["oe_history"] = table[req0_idx, :req0_len].detach().clone()
 
-        req_to_token = forward_batch.req_to_token_pool.req_to_token
-        slots = req_to_token[req0_idx, :req0_len].long()
-        from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+        from sglang.srt.model_executor.forward_context import (
+            get_req_to_token_pool,
+            get_token_to_kv_pool,
+        )
 
+        req_to_token = get_req_to_token_pool().req_to_token
+        slots = req_to_token[req0_idx, :req0_len].long()
         pool = get_token_to_kv_pool()
         kv_layers: Dict[str, Dict[str, torch.Tensor]] = {}
         for attn_lid in range(num_layers * 2):
@@ -152,7 +155,14 @@ class StepCapture:
         self._should_save = should_save
         self.mode = str(forward_batch.forward_mode)
         self.num_tokens = int(input_ids.numel())
-        self.tail_start = max(0, self.num_tokens - _TAIL_TOKENS)
+        q, rem = divmod(self.num_tokens, max(tp_size, 1))
+        self.rank_row_start = rank * q + min(rank, rem)
+        self.rank_row_len = q + (1 if rank < rem else 0)
+        self.local_sample_end = self.rank_row_len
+        self.local_sample_start = max(0, self.local_sample_end - _TAIL_TOKENS)
+        self.sample_start = self.rank_row_start + self.local_sample_start
+        self.sample_end = self.rank_row_start + self.local_sample_end
+        self.tail_start = self.sample_start
         self.num_layers = num_layers
         self.layer = -1
 
@@ -176,11 +186,14 @@ class StepCapture:
         t = tensor.detach()
         if full_rows:
             return t.clone()
-        if t.ndim >= 1 and t.shape[0] == self.num_tokens:
-            return t[self.tail_start :].clone()
-        # For TP-scattered MoE tensors (shape[0] != num_tokens), keep up to _TAIL_TOKENS rows.
-        if t.ndim >= 1 and t.shape[0] > _TAIL_TOKENS:
-            return t[-_TAIL_TOKENS:].clone()
+        if t.ndim >= 1:
+            n = t.shape[0]
+            if n == self.num_tokens:
+                return t[self.sample_start : self.sample_end].clone()
+            if n == self.rank_row_len and self.rank_row_len > 0:
+                return t[self.local_sample_start : self.local_sample_end].clone()
+            if n > _TAIL_TOKENS:
+                return t[-_TAIL_TOKENS:].clone()
         return t.clone()
 
     def save(self, name: str, tensor: Optional[torch.Tensor], *, full_rows: bool = False) -> None:
@@ -210,6 +223,10 @@ class StepCapture:
                 "mode": self.mode,
                 "num_tokens": self.num_tokens,
                 "tail_start": self.tail_start,
+                "sample_start": self.sample_start,
+                "sample_end": self.sample_end,
+                "rank_row_start": self.rank_row_start,
+                "rank_row_len": self.rank_row_len,
                 "num_layers": self.num_layers,
                 "scalars": self.scalars,
                 "req0_pool_idx": kv_oe.get("req0_pool_idx"),
@@ -229,13 +246,14 @@ class StepCapture:
         out_path = out_dir / f"step_{self.step:04d}_rank{self.rank}_{mode_tag}_T{self.num_tokens}.pt"
         torch.save(payload, out_path)
         logger.info(
-            "LONGCAT_CPU_VERIFY saved %s (mode=%s T=%d tail=%d..%d req0_len=%s tensors=%d)",
+            "LONGCAT_CPU_VERIFY saved %s (mode=%s T=%d sample=%d..%d req0_len=%s kv_layers=%d tensors=%d)",
             out_path,
             self.mode,
             self.num_tokens,
-            self.tail_start,
-            self.num_tokens,
+            self.sample_start,
+            self.sample_end,
             kv_oe.get("req0_seq_len"),
+            len(kv_oe.get("kv_layers", {})),
             len(self.tensors),
         )
         return out_path
@@ -277,12 +295,15 @@ def begin_step(
     return cap, token
 
 
-def end_step(handle: Optional[tuple[StepCapture, contextvars.Token]]) -> None:
+def end_step(
+    handle: Optional[tuple[StepCapture, contextvars.Token]], *, flush: bool = True
+) -> None:
     if handle is None:
         return
     cap, token = handle
     try:
-        cap.flush()
+        if flush:
+            cap.flush()
     finally:
         ACTIVE.reset(token)
 

@@ -517,10 +517,10 @@ class LongcatFlashDecoderLayer(nn.Module):
         cap = _cpu_verify.ACTIVE.get() if _cpu_verify.ENABLED else None
         if cap is not None:
             cap.layer = self.layer_id
-            cap.save("layer.input", residual_batch.snapshot(hidden_states, forward_batch))
         # first_attn
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         if cap is not None:
+            cap.save("layer.input", residual_batch.stream_of(forward_batch).residual)
             cap.save("attn0.input", hidden_states)
         if hidden_states.shape[0] != 0:
             attn_out = self.self_attn[0](
@@ -537,12 +537,12 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
         if cap is not None:
             cap.save(
                 "attn0.post_residual",
-                residual_batch.snapshot(hidden_states, forward_batch),
+                residual_batch.stream_of(forward_batch).residual,
             )
-        hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
         moe_hidden_states = self.mlp(hidden_states.clone())
         if _is_npu:
             moe_hidden_states, zero_expert_result = moe_hidden_states
@@ -568,8 +568,16 @@ class LongcatFlashDecoderLayer(nn.Module):
             self.second_ffn_boundary,
             forward_batch,
         )
-        if cap is not None:
-            cap.save("layer.output", residual_batch.snapshot(hidden_states, forward_batch))
+        if cap is not None and cap._should_save:
+            stream = residual_batch.stream_of(forward_batch)
+            if (
+                stream.residual is not None
+                and stream.pending is not None
+                and stream.pending.value is not None
+                and stream.pending.owed is None
+                and stream.residual.shape == stream.pending.value.shape
+            ):
+                cap.save("layer.output", stream.residual + stream.pending.value)
         return hidden_states, prev_topk_indices
 
     def forward_mlp(
@@ -589,15 +597,14 @@ class LongcatFlashDecoderLayer(nn.Module):
             cap.save("dense0.input", hidden_states)
         hidden_states = self.mlps[0](hidden_states)
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
-        if cap is not None:
-            cap.save(
-                "dense0.post_residual",
-                residual_batch.snapshot(hidden_states, forward_batch),
-            )
 
         # second_attn_boundary
         hidden_states = self.second_attn_boundary.prepare(hidden_states, forward_batch)
         if cap is not None:
+            cap.save(
+                "dense0.post_residual",
+                residual_batch.stream_of(forward_batch).residual,
+            )
             cap.save("attn1.input", hidden_states)
         if hidden_states.shape[0] != 0:
             attn_out = self.self_attn[1](
@@ -614,21 +621,15 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         # second_mlp
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
         if cap is not None:
             cap.save(
                 "attn1.post_residual",
-                residual_batch.snapshot(hidden_states, forward_batch),
+                residual_batch.stream_of(forward_batch).residual,
             )
-        hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
-        if cap is not None:
             cap.save("dense1.input", hidden_states)
         hidden_states = self.mlps[1](hidden_states)
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
-        if cap is not None:
-            cap.save(
-                "dense1.post_residual",
-                residual_batch.snapshot(hidden_states, forward_batch),
-            )
 
         return hidden_states, prev_topk_indices
 
@@ -799,6 +800,7 @@ class LongcatFlashForCausalLM(nn.Module):
             if _cpu_verify.ENABLED
             else None
         )
+        succeeded = False
         try:
             hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
 
@@ -811,9 +813,10 @@ class LongcatFlashForCausalLM(nn.Module):
             )
             if verify_handle is not None and getattr(out, "next_token_logits", None) is not None:
                 _cpu_verify.tap("lm_head.logits", out.next_token_logits, full_rows=True)
+            succeeded = True
             return out
         finally:
-            _cpu_verify.end_step(verify_handle)
+            _cpu_verify.end_step(verify_handle, flush=succeeded)
 
     def post_load_weights(self, weight_names=None):
         # Perform post-processing after loading weights

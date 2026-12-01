@@ -354,9 +354,10 @@ def verify_capture_file(
     cfg = reader.config
 
     num_layers = int(meta["num_layers"])
-    tail_start = int(meta["tail_start"])
+    sample_start = int(meta.get("sample_start", meta["tail_start"]))
+    sample_end = int(meta.get("sample_end", meta["num_tokens"]))
     positions_all = snap["positions"]
-    positions_tail = positions_all[tail_start:]
+    positions_tail = positions_all[sample_start:sample_end]
     eps = float(cfg.get("rms_norm_eps", 1e-5))
     hidden_size = int(cfg["hidden_size"])
     q_lora_rank = int(cfg["q_lora_rank"])
@@ -384,7 +385,7 @@ def verify_capture_file(
     print("\n" + "=" * 88)
     print(
         f"FILE: {capture_path.name} | mode={meta['mode']} T={meta['num_tokens']} "
-        f"tail={tail_start}..{meta['num_tokens']} pos={positions_tail.tolist()} "
+        f"sample={sample_start}..{sample_end} pos={positions_tail.tolist()} "
         f"req0_len={meta.get('req0_seq_len')} layers={num_layers}"
     )
     print("=" * 88)
@@ -678,23 +679,43 @@ def verify_capture_file(
                     compare_stats(tensors[in_key], ref_in),
                     warn_thresh=warn_thresh,
                 )
-            if in_key in tensors and out_key in tensors and residual_in_key in tensors:
-                mp = f"{lp}.mlps.{d_idx}"
-                wg, fg = reader.get_linear_weight(f"{mp}.gate_proj")
-                wu, fu = reader.get_linear_weight(f"{mp}.up_proj")
-                wd, fd = reader.get_linear_weight(f"{mp}.down_proj")
-                xd = tensors[in_key]
-                g_f, g_s = linear_fp32_and_sim(xd, wg, fg)
-                u_f, u_s = linear_fp32_and_sim(xd, wu, fu)
-                d_f, _ = linear_fp32_and_sim(F.silu(g_f) * u_f, wd, False)
-                _, d_s = linear_fp32_and_sim(F.silu(g_s) * u_s, wd, fd)
-                res = tensors[residual_in_key].float()
-                all_ok &= _print_row(
-                    f"L{layer_id}.dense{d_idx}.post_residual",
-                    compare_stats(tensors[out_key], res + d_f),
-                    compare_stats(tensors[out_key], res + d_s),
-                    warn_thresh=warn_thresh,
+            if in_key in tensors and residual_in_key in tensors:
+                has_out = out_key in tensors
+                has_merge = (
+                    d_idx == 1
+                    and not has_out
+                    and f"{p}.layer.output" in tensors
+                    and f"{p}.moe.experts_out" in tensors
+                    and tensors[f"{p}.moe.experts_out"].shape == tensors[f"{p}.layer.output"].shape
                 )
+                if has_out or has_merge:
+                    mp = f"{lp}.mlps.{d_idx}"
+                    wg, fg = reader.get_linear_weight(f"{mp}.gate_proj")
+                    wu, fu = reader.get_linear_weight(f"{mp}.up_proj")
+                    wd, fd = reader.get_linear_weight(f"{mp}.down_proj")
+                    xd = tensors[in_key]
+                    g_f, g_s = linear_fp32_and_sim(xd, wg, fg)
+                    u_f, u_s = linear_fp32_and_sim(xd, wu, fu)
+                    d_f, _ = linear_fp32_and_sim(F.silu(g_f) * u_f, wd, False)
+                    _, d_s = linear_fp32_and_sim(F.silu(g_s) * u_s, wd, fd)
+                    res = tensors[residual_in_key].float()
+                    if has_out:
+                        all_ok &= _print_row(
+                            f"L{layer_id}.dense{d_idx}.post_residual",
+                            compare_stats(tensors[out_key], res + d_f),
+                            compare_stats(tensors[out_key], res + d_s),
+                            warn_thresh=warn_thresh,
+                        )
+                    else:
+                        moe_t = tensors[f"{p}.moe.experts_out"].float()
+                        if f"{p}.moe.zero_out" in tensors:
+                            moe_t = moe_t + tensors[f"{p}.moe.zero_out"].float()
+                        all_ok &= _print_row(
+                            f"L{layer_id}.layer.output (dense1+moe+merge)",
+                            compare_stats(tensors[f"{p}.layer.output"], res + d_f + moe_t),
+                            compare_stats(tensors[f"{p}.layer.output"], res + d_s + moe_t),
+                            warn_thresh=warn_thresh,
+                        )
 
         _verify_dense(0, f"{p}.attn0.post_residual")
         _verify_attn(1, f"{p}.dense0.post_residual")
@@ -728,20 +749,26 @@ def verify_capture_file(
             warn_thresh=warn_thresh,
         )
     if "model.final_norm" in tensors and "lm_head.logits" in tensors:
-        w_lm = reader.get_raw("lm_head.weight").float()
-        npu_logits = tensors["lm_head.logits"].float()
-        fn_t = tensors["model.final_norm"]
-        # Align last row(s) of final_norm with next_token_logits
-        n_l = npu_logits.shape[0]
-        ref_logits = F.linear(fn_t[-n_l:].float(), w_lm)
-        npu_top1 = npu_logits.argmax(dim=-1).tolist()
-        cpu_top1 = ref_logits.argmax(dim=-1).tolist()
-        all_ok &= _print_row(
-            "lm_head.logits",
-            compare_stats(npu_logits, ref_logits),
-            warn_thresh=warn_thresh,
-            extra=f"top1_npu={npu_top1} top1_cpu={cpu_top1}",
-        )
+        if sample_end == int(meta["num_tokens"]):
+            w_lm = reader.get_raw("lm_head.weight").float()
+            npu_logits = tensors["lm_head.logits"].float()
+            fn_t = tensors["model.final_norm"]
+            # Align last row(s) of final_norm with next_token_logits
+            n_l = npu_logits.shape[0]
+            ref_logits = F.linear(fn_t[-n_l:].float(), w_lm)
+            npu_top1 = npu_logits.argmax(dim=-1).tolist()
+            cpu_top1 = ref_logits.argmax(dim=-1).tolist()
+            all_ok &= _print_row(
+                "lm_head.logits",
+                compare_stats(npu_logits, ref_logits),
+                warn_thresh=warn_thresh,
+                extra=f"top1_npu={npu_top1} top1_cpu={cpu_top1}",
+            )
+        else:
+            print(
+                f"  [SKIP] lm_head.logits                  "
+                f"(rank {meta.get('rank')} sample {sample_start}..{sample_end} != last token {meta['num_tokens']}; checked on decode steps)"
+            )
 
     return all_ok
 
