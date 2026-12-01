@@ -125,7 +125,13 @@ def _extract_req0_kv_and_oe(forward_batch, num_layers: int) -> Dict[str, Any]:
 
 
 class StepCapture:
-    """Collects tail-token activations for one target forward pass."""
+    """Collects tail-token activations for one target forward pass.
+
+    Every TP rank instantiates a ``StepCapture`` in lockstep so collective hooks
+    such as ``residual_batch.snapshot()`` execute identically across all ranks;
+    only ranks with ``should_save=True`` (rank 0 by default) retain tensors and
+    write ``.pt`` files to disk.
+    """
 
     def __init__(
         self,
@@ -137,27 +143,34 @@ class StepCapture:
         positions: torch.Tensor,
         forward_batch,
         num_layers: int,
+        should_save: bool,
     ) -> None:
         self.step = step
         self.rank = rank
         self.tp_size = tp_size
         self.ep_size = ep_size
+        self._should_save = should_save
         self.mode = str(forward_batch.forward_mode)
         self.num_tokens = int(input_ids.numel())
         self.tail_start = max(0, self.num_tokens - _TAIL_TOKENS)
         self.num_layers = num_layers
         self.layer = -1
 
-        self.input_ids = input_ids.detach().clone()
-        self.positions = positions.detach().clone()
-        self.seq_lens = (
-            forward_batch.seq_lens.detach().clone()
-            if forward_batch.seq_lens is not None
-            else None
-        )
         self.tensors: Dict[str, torch.Tensor] = {}
         self.scalars: Dict[str, Any] = {}
         self._forward_batch = forward_batch
+        if should_save:
+            self.input_ids = input_ids.detach().clone()
+            self.positions = positions.detach().clone()
+            self.seq_lens = (
+                forward_batch.seq_lens.detach().clone()
+                if forward_batch.seq_lens is not None
+                else None
+            )
+        else:
+            self.input_ids = None
+            self.positions = None
+            self.seq_lens = None
 
     def _slice_tensor(self, tensor: torch.Tensor, full_rows: bool = False) -> torch.Tensor:
         t = tensor.detach()
@@ -171,16 +184,20 @@ class StepCapture:
         return t.clone()
 
     def save(self, name: str, tensor: Optional[torch.Tensor], *, full_rows: bool = False) -> None:
-        if tensor is None:
+        if not self._should_save or tensor is None:
             return
         key = f"L{self.layer}.{name}" if self.layer >= 0 and not name.startswith(("embed.", "model.", "lm_head.", "L")) else name
         self.tensors[key] = self._slice_tensor(tensor, full_rows=full_rows)
 
     def save_scalar(self, name: str, value: Any) -> None:
+        if not self._should_save:
+            return
         key = f"L{self.layer}.{name}" if self.layer >= 0 and not name.startswith("L") else name
         self.scalars[key] = value
 
-    def flush(self) -> Path:
+    def flush(self) -> Optional[Path]:
+        if not self._should_save:
+            return None
         kv_oe = _extract_req0_kv_and_oe(self._forward_batch, self.num_layers)
         out_dir = Path(_OUT_DIR_STR)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -236,8 +253,6 @@ def begin_step(
     if forward_batch.forward_mode.is_idle() or input_ids.numel() == 0:
         return None
     rank, tp_size, ep_size = _get_rank_info()
-    if not _ALL_RANKS and rank != 0:
-        return None
     if _STEP_COUNTER >= _MAX_STEPS:
         return None
     if _MIN_SEQ_LEN > 0 and forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
@@ -246,7 +261,18 @@ def begin_step(
             return None
     step = _STEP_COUNTER
     _STEP_COUNTER += 1
-    cap = StepCapture(step, rank, tp_size, ep_size, input_ids, positions, forward_batch, num_layers)
+    should_save = _ALL_RANKS or rank == 0
+    cap = StepCapture(
+        step,
+        rank,
+        tp_size,
+        ep_size,
+        input_ids,
+        positions,
+        forward_batch,
+        num_layers,
+        should_save=should_save,
+    )
     token = ACTIVE.set(cap)
     return cap, token
 
