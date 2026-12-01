@@ -35,6 +35,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
+from sglang.srt.models import longcat_slices as slices
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -251,6 +252,15 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
+        cap = slices.ACTIVE.get() if slices.ENABLED else None
+        if cap is not None:
+            state = running_state["ascend_ops_forward_state"]
+            groups = cap.expert_map(state, self.config)
+            cap.expert_values(
+                groups, "input", x, operand=True, scale=runner_input.hidden_states_scale
+            )
+            cap.expert_values(groups, "input_scale", runner_input.hidden_states_scale)
+
         if _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
@@ -274,6 +284,9 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
             )
 
+            if cap is not None:
+                cap.expert_values(groups, "w13", hidden_states)
+
             # --- Activation ---
             # Grouped-row activations require dispatch metadata.
             if isinstance(
@@ -295,6 +308,12 @@ class AscendRunnerCore(MoeRunnerCore):
                     hidden_states
                 )
 
+        if cap is not None:
+            cap.expert_values(
+                groups, "activation", hidden_states, operand=True, scale=pertoken_scale
+            )
+            cap.expert_values(groups, "activation_scale", pertoken_scale)
+
         # --- w2 (down) projection ---
         hidden_states = self.config.layer.w2_kernel.apply(
             quant_info,
@@ -305,6 +324,8 @@ class AscendRunnerCore(MoeRunnerCore):
             weight_prefix="w2",
             group_list_type=group_list_type,
         )
+        if cap is not None:
+            cap.expert_values(groups, "w2", hidden_states)
         return AscendRunnerOutput(hidden_states=hidden_states)
 
 

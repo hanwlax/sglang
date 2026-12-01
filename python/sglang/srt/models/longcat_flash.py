@@ -100,6 +100,7 @@ from sglang.srt.model_loader.utils import (
     should_deepgemm_weight_requant_ue8m0,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import longcat_slices as slices
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.runtime_context import (
@@ -336,12 +337,17 @@ class LongcatFlashMoE(nn.Module):
 
         # router_logits: (num_tokens, n_experts)
         router_logits = self.router(hidden_states)
+        if slices.ENABLED:
+            slices.tap("moe.router_logits", router_logits)
         topk_weights, topk_idx, _ = self.topk(
             hidden_states,
             router_logits,
         )
         if _is_npu:
             topk_weights = topk_weights * self.routed_scaling_factor
+        if slices.ENABLED:
+            slices.tap("moe.route_ids", topk_idx)
+            slices.tap("moe.route_weights", topk_weights)
         # MC2 combine consumes the original identity IDs and weights. Prefill
         # and the other backends add their weighted identity on the source rank.
         if (
@@ -362,9 +368,15 @@ class LongcatFlashMoE(nn.Module):
                 hidden_states=hidden_states,
                 **zero_expert_kwargs,
             )
+        if slices.ENABLED:
+            slices.tap("moe.dispatch_ids", topk_idx)
+            slices.tap("moe.dispatch_weights", topk_weights)
+            slices.tap("moe.identity", zero_expert_result)
         topk_output = StandardTopKOutput(topk_weights, topk_idx, _)
 
         final_hidden_states = self.experts(hidden_states, topk_output)
+        if slices.ENABLED:
+            slices.tap("moe.combine", final_hidden_states)
 
         if _is_npu:
             return final_hidden_states.view(num_tokens, hidden_dim), zero_expert_result
@@ -502,8 +514,17 @@ class LongcatFlashDecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         prev_topk_indices: Optional[torch.Tensor],
     ) -> torch.Tensor:
+        cap = slices.ACTIVE.get() if slices.ENABLED else None
+        if cap is not None:
+            cap.layer = self.layer_id
+            cap.save(
+                "layer.input", residual_batch.snapshot(hidden_states, forward_batch)
+            )
         # first_attn
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        if slices.ENABLED:
+            slices.tap("attn0.input", hidden_states)
+            slices.tap("attn0.input.residual", forward_batch.residual_stream.residual)
         if hidden_states.shape[0] != 0:
             attn_out = self.self_attn[0](
                 positions=positions,
@@ -516,10 +537,15 @@ class LongcatFlashDecoderLayer(nn.Module):
                 hidden_states, prev_topk_indices = attn_out
             else:
                 hidden_states = attn_out
+            if slices.ENABLED:
+                slices.tap("attn0.local_output", hidden_states)
 
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
+        if slices.ENABLED:
+            slices.tap("moe.input", hidden_states)
+            slices.tap("moe.input.residual", forward_batch.residual_stream.residual)
         moe_hidden_states = self.mlp(hidden_states.clone())
         if _is_npu:
             moe_hidden_states, zero_expert_result = moe_hidden_states
@@ -531,6 +557,8 @@ class LongcatFlashDecoderLayer(nn.Module):
             rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
             moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
 
+        if slices.ENABLED:
+            slices.tap("moe.branch_with_identity", moe_hidden_states)
         hidden_states, prev_topk_indices = self.forward_mlp(
             hidden_states,
             positions,
@@ -545,6 +573,13 @@ class LongcatFlashDecoderLayer(nn.Module):
             self.second_ffn_boundary,
             forward_batch,
         )
+        if cap is not None:
+            stream = forward_batch.residual_stream
+            cap.save("layer.branch", stream.pending.value)
+            cap.save("layer.residual", stream.residual)
+            cap.save(
+                "layer.output", residual_batch.snapshot(hidden_states, forward_batch)
+            )
         return hidden_states, prev_topk_indices
 
     def forward_mlp(
@@ -559,11 +594,18 @@ class LongcatFlashDecoderLayer(nn.Module):
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
+        if slices.ENABLED:
+            slices.tap("dense0.input", hidden_states)
         hidden_states = self.mlps[0](hidden_states)
+        if slices.ENABLED:
+            slices.tap("dense0.output", hidden_states)
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
         hidden_states = self.second_attn_boundary.prepare(hidden_states, forward_batch)
+        if slices.ENABLED:
+            slices.tap("attn1.input", hidden_states)
+            slices.tap("attn1.input.residual", forward_batch.residual_stream.residual)
         if hidden_states.shape[0] != 0:
             attn_out = self.self_attn[1](
                 positions=positions,
@@ -576,11 +618,18 @@ class LongcatFlashDecoderLayer(nn.Module):
                 hidden_states, prev_topk_indices = attn_out
             else:
                 hidden_states = attn_out
+            if slices.ENABLED:
+                slices.tap("attn1.local_output", hidden_states)
 
         # second_mlp
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
+        if slices.ENABLED:
+            slices.tap("dense1.input", hidden_states)
+            slices.tap("dense1.input.residual", forward_batch.residual_stream.residual)
         hidden_states = self.mlps[1](hidden_states)
+        if slices.ENABLED:
+            slices.tap("dense1.output", hidden_states)
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states, prev_topk_indices
@@ -640,6 +689,7 @@ class LongcatFlashModel(nn.Module):
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
+    @slices.trace_forward
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -685,6 +735,8 @@ class LongcatFlashModel(nn.Module):
             hidden_states, forward_batch, self.norm, skip_empty=True
         )
 
+        if slices.ENABLED:
+            slices.tap("model.final_norm", hidden_states)
         if len(aux_hidden_states) == 0:
             return hidden_states
 

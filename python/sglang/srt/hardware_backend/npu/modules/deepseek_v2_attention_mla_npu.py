@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.models import longcat_slices as slices
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -497,6 +498,12 @@ def forward_dsa_prepare_npu(
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
+        if slices.ENABLED and slices.ACTIVE.get() is not None:
+            slices.tap(f"attn{m.layer_id % 2}.q_lora", q_lora)
+            slices.tap(f"attn{m.layer_id % 2}.k_nope", k_nope)
+            slices.tap(f"attn{m.layer_id % 2}.q_nope", q_nope)
+            slices.tap(f"attn{m.layer_id % 2}.q_pe_pre", q_pe)
+            slices.tap(f"attn{m.layer_id % 2}.k_pe_pre", k_pe)
         q_nope_out = torch_npu.npu_transpose_batchmatmul(
             q_nope,
             m.w_kc,
@@ -551,6 +558,11 @@ def forward_dsa_prepare_npu(
     if backend.uses_dcp_partial_attention(forward_batch):
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
+    if slices.ENABLED and slices.ACTIVE.get() is not None:
+        slices.tap(f"attn{m.layer_id % 2}.q_absorbed", q_nope_out)
+        slices.tap(f"attn{m.layer_id % 2}.q_rope", q_pe)
+        slices.tap(f"attn{m.layer_id % 2}.k_rope", k_pe)
+        slices.tap(f"attn{m.layer_id % 2}.index_slots", topk_indices)
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
 
     return (
@@ -595,6 +607,8 @@ def forward_dsa_core_npu(
         topk_indices=topk_indices,
     )
 
+    if slices.ENABLED and slices.ACTIVE.get() is not None:
+        slices.tap(f"attn{m.layer_id % 2}.attention", attn_output)
     perm_x1 = (1, 0, 2)
     if not _is_npu_arch35 and m.num_local_heads * m.kv_lora_rank >= 65536:
         # A2/A3's fused input transpose requires heads * kv_lora_rank < 65536.
@@ -610,6 +624,8 @@ def forward_dsa_core_npu(
 
     attn_bmm_output = attn_bmm_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
+    if slices.ENABLED and slices.ACTIVE.get() is not None:
+        slices.tap(f"attn{m.layer_id % 2}.v_bmm", attn_bmm_output)
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)

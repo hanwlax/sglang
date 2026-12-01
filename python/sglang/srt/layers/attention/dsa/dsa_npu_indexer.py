@@ -19,6 +19,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import longcat_slices as slices
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
@@ -490,6 +491,10 @@ class DSANPUIndexerMixin:
             torch.npu.current_stream().wait_event(weights_event)
         if _use_ag_after_qlora and input_on_attn_tp_slices:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
+        if slices.ENABLED and slices.ACTIVE.get() is not None:
+            slices.tap(f"attn{layer_id % 2}.indexer.q_rope", q)
+            slices.tap(f"attn{layer_id % 2}.indexer.k_cache_input", k)
+            slices.tap(f"attn{layer_id % 2}.indexer.weights", weights)
         block_table = get_attn_backend().forward_metadata.block_tables
         if self.num_init_tokens or self.num_local_tokens:
             return self._forward_npu_lsa_indexer(

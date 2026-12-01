@@ -1,0 +1,79 @@
+# 950DT 单机裁层 INT8 / FP8 激活对照
+
+本工具基于 `longcat2.0-ascend-ops` 的 `caa0e1ba9303`。两轮服务在同一台机器串行运行，使用相同源代码、裁层策略、tokenizer 词表、TP/EP、输入 ID 和 ascend_ops 预填充策略。适用于固定前缀的 eager EXTEND。两边实际加载几个 block 就逐个采几个。默认用 Eliza fixture 的前 128 个 ID，保存位置 108–127。一次只发一个请求。此采集不会重现 GPQA 数万步自由 decode 的状态。
+
+## 从拉取开始
+
+在绿区原容器的 Bash 中执行。若工作目录已存在，复用已检出的同一提交。
+
+```bash
+cd /mnt/share/hanwlax/workspace/sglang
+git fetch https://github.com/hanwlax/sglang.git refs/heads/longcat2.0-ascend-ops-activation-slices
+export W=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices
+git worktree add --detach "$W" FETCH_HEAD
+git -C "$W" log -1 --oneline
+export P=/mnt/share/hanwlax/workspace/progress/longcat2_0
+export T="$W/scripts/longcat2_950dt"
+```
+
+## 起服和重放
+
+在两份已跑通的单机裁层启动脚本中确认服务子进程用 `$W/python`。若脚本重设 PYTHONPATH，在 python3 -m sglang.launch_server 之前加入以下三行。包路径应在新工作树中。
+
+```bash
+export PYTHONPATH="/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/python${PYTHONPATH:+:$PYTHONPATH}"
+export LONGCAT_CAPTURE_SLICES=1
+python3 -c 'from sglang.srt.models import longcat_slices as s; print(s.__file__, s.ENABLED, flush=True)'
+```
+
+沿用现有权重和算子安装。例：一机 8 卡为 TP8 / EP8，attention DP、CP、DCP、PP 均为 1。两轮使用相同 `--moe-a2a-backend ascend_ops` 与相同的 ascend_ops 配置、BF16 KV、单请求。INT8 主模型使用 `--quantization compressed-tensors`，FP8 使用 `--quantization fp8`。本次诊断移除 speculative 参数，关闭图（`--disable-cuda-graph`），chunked-prefill-size 至少等于请求长度。保留原有 HCCL 等机器配置。启动脚本有硬编码路径时，以服务子进程启动前打印的路径为准。
+
+先启动 INT8。服务 ready 后在同机另一个 shell 执行以下命令。保持服务端和客户端可见同一个 `$P` 挂载。正常结束时，标准输出只有采集目录；错误返回非零。
+
+```bash
+export W=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices
+export T="$W/scripts/longcat2_950dt"
+export P=/mnt/share/hanwlax/workspace/progress/longcat2_0
+cd "$P"
+set -o pipefail
+python3 "$T/activation_slices.py" capture int8 --tp 8 | tee "$P/int8.slice.path"
+```
+
+按原流程停止 INT8，启动 FP8，重复请求。以下命令在客户端 shell 中执行。
+
+```bash
+python3 "$T/activation_slices.py" capture fp8 --tp 8 | tee "$P/fp8.slice.path"
+A=$(cat "$P/int8.slice.path")
+B=$(cat "$P/fp8.slice.path")
+python3 "$T/activation_slices.py" compare "$A" "$B" > "$B/vs_int8.jsonl"
+grep -F 'layer.output"' "$B/vs_int8.jsonl"
+```
+
+非默认端口加 `--url http://127.0.0.1:端口`。自有请求在两轮都加 `--ids /path/to/ids.json --tokens N`。输入为整数 JSON 列表或含 `prompt_ids` 的对象，截取前 N 个；实际长度至少 20 且可被 TP 整除。若要分析某次错误之前的上下文，可把原 prompt IDs 和同一段已生成的 IDs 连成固定输入。运行目录还保留 `request.json`、`response.json`、`server.json`、各 rank 的 `DONE_TP*.json`。请求被分块、命中前缀导致位置不全，或漏开采集时，客户端会报缺失清单。
+
+## 保存的逻辑节点
+
+| 范围 | 实际计算路径上的输出 |
+| --- | --- |
+| 每个 block | layer.input、layer.branch（合并后尚待残差更新的分量）、layer.residual、layer.output（应用该更新后的完整输出）；最后一个 block 另有 model.final_norm |
+| 两段 Attention | boundary 准备后的输入/残差、fused QKV A、Q/K RMSNorm 后的 Q LoRA/K、Q B、拆分的 Q/K 位置分量、吸收 K 权重后的 Q、旋转后的 Q/K、Indexer 投影和归一化、Indexer 旋转后 Q 和缓存写入 K、权重及选中的索引槽、稀疏 Attention、V BMM、O 投影、本地输出 |
+| 两段 dense MLP | 实际输入、gate_up_proj、SwiGLU、down_proj、分支输出 |
+| MoE | router logits、处理 identity 前的全局 top-k ID 和实际缩放后的权重、送入 dispatch 的 ID 和权重、各专家收到的输入、W13、activation、W2、可用的 per-token scale、合并输出、identity 和对齐行并加回 identity 的输出 |
+
+文件记录实际执行且有可见 Tensor 的边界。复用索引的层可有索引结果而没有新的 Indexer 投影。融合 W13+激活时只存在融合输出。量化器和设备内核私有 UB、中间累加器等不在该目录。专家名 `moe.expert<ID>` 使用全局编号，只为最后 20 个位置实际路由到的专家保存行。AllGather 使用现有 expanded row map，AllToAllV 将诊断用的 token/专家标签按原 split 单独交换一次，再按本地实际 permute 取行。探针不替换生产的路由或专家计算；CPU 拷贝和附加交换会影响时序，采集过程不用于测吞吐或排除竞态。
+
+## 比较和查看
+
+每项最多 20×30，以源位置和同一 TP rank 的本地特征列为坐标。大于二维的张量将后续维度按原顺序展平。20 行按整条请求的位置计算，TP 行分片仅保留交集。列也是局部窗口；一个 head 或专家切片中的前 30 列不能代表所有 head 或通道。
+
+`vs_int8.jsonl` 输出 INT8 窗口 RMS、FP8 RMS、误差 RMS、最大绝对误差、该处两方实际值和 `relative_l2 = ||FP8-INT8||₂ / ||INT8||₂`。INT8 窗口范数为零时该比值为 null。nonfinite 单列计数，误差指标仅基于双方都有限的元素。每行是一对物理上可对齐的 rank/节点窗口，缺失、布局不同及无共同专家行会有状态项。专家仅比同 token 同专家；路由权重按全局专家匹配。索引槽位置比较和不可直接数值比较的量化编码另列。对称 INT8 单 token 单浮点 scale 可用时，专家输入及激活另存 dequantized 窗口，对应的 BF16/FP16 实值也使用同名节点。scale 布局不同应按实际量化约定另行解码。
+
+用之前的矩阵网页分别打开两次采集，选同一个 block、节点和 TP；专家节点还应对照行的原始 token 位置。网页也可以直接指定单个 `.pt`。
+
+```bash
+python3 "$T/view_matrix.py" --root "$A" --label INT8 --port 8765
+# 在另一个终端，先恢复 T 和 B
+python3 "$T/view_matrix.py" --root "$B" --label FP8 --port 8766
+```
+
+若某节点有突增，先查路由一致性，再对该点扩大行、列或 head 覆盖及做实际输入的独立算子参考。两种权重之间的相对差异本身不能判定一方算错。
