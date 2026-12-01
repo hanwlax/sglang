@@ -51,6 +51,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import (
+    get_is_extend_in_batch,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
@@ -317,6 +318,14 @@ class LongcatFlashMoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
         self.topk.bind_runner_backend(self.experts.runner_backend)
+        self.use_mc2_copy_experts = (
+            _is_npu
+            and self.zero_expert_type == "identity"
+            and self.zero_expert_num > 0
+            and get_moe_a2a_backend().is_ascend_ops()
+        )
+        if self.use_mc2_copy_experts:
+            self.experts.dispatcher.enable_mc2_copy_experts(self.zero_expert_num)
 
     def forward(
         self, hidden_states: torch.Tensor
@@ -333,7 +342,13 @@ class LongcatFlashMoE(nn.Module):
         )
         if _is_npu:
             topk_weights = topk_weights * self.routed_scaling_factor
-        if self.zero_expert_type is not None and num_tokens > 0:
+        # MC2 combine consumes the original identity IDs and weights. Prefill
+        # and the other backends add their weighted identity on the source rank.
+        if (
+            self.zero_expert_type is not None
+            and num_tokens > 0
+            and (not self.use_mc2_copy_experts or get_is_extend_in_batch())
+        ):
             zero_expert_kwargs = (
                 {"identity_mask_value": -1 if get_moe_a2a_backend().is_deepep() else 0}
                 if _is_npu

@@ -67,6 +67,53 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
         with self.assertRaisesRegex(NotImplementedError, "mc2.*fp8"):
             dispatcher._quant_mode("mc2")
 
+    def test_mc2_copy_experts_use_the_padded_dispatch_input_for_combine(self):
+        dispatcher = self._dispatcher_for_quant_mode()
+        dispatcher.num_experts = 4
+        dispatcher.ep_size = 2
+        dispatcher.ep_rank = 0
+        dispatcher._ep_comm_name = "test"
+        dispatcher._pad_buffers = {}
+        dispatcher.moe_ascend_ops_config = AscendOpsConfig()
+        dispatcher.enable_mc2_copy_experts(3)
+        x = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)
+        # Multiple identity routes, including a token with no routed expert.
+        ids = torch.tensor([[0, 4, 6], [6, 5, 4]], dtype=torch.int32)
+        weights = torch.tensor([[0.5, 0.2, 0.3], [0.1, 0.2, 0.7]])
+
+        with patch(
+            "sglang.srt.layers.moe.token_dispatcher.ascend_ops.torch_npu", create=True
+        ) as ops:
+            metadata = torch.empty(0, dtype=torch.int32)
+            ops.npu_moe_distribute_dispatch_v2.return_value = (
+                x,
+                None,
+                metadata,
+                metadata,
+                metadata,
+                None,
+                None,
+            )
+            dispatched = dispatcher._dispatch_mc2(x, ids, weights, 4, "low_latency")
+            args, kwargs = ops.npu_moe_distribute_dispatch_v2.call_args
+            padded_x, padded_ids = args[:2]
+            self.assertEqual(args[5], 4)
+            self.assertEqual(kwargs["copy_expert_num"], 3)
+            self.assertEqual(
+                kwargs["x_active_mask"].tolist(), [True, True, False, False]
+            )
+            torch.testing.assert_close(padded_ids[:2], ids)
+
+            ops.npu_moe_distribute_combine_v2.return_value = padded_x
+            out = dispatcher.combine(AscendOpsCombineInput(x, dispatched.forward_state))
+            combine_args, combine_kwargs = ops.npu_moe_distribute_combine_v2.call_args
+            self.assertIs(combine_args[1], padded_ids)
+            torch.testing.assert_close(combine_args[4][:2], weights)
+            self.assertIs(combine_kwargs["x_active_mask"], kwargs["x_active_mask"])
+            self.assertEqual(combine_kwargs["copy_expert_num"], 3)
+            self.assertIs(combine_kwargs["ori_x"], padded_x)
+            torch.testing.assert_close(out, x)
+
     # Protects AllGather row metadata when attention CP/DP creates uneven shards.
     def test_allgather_row_sizes_use_actual_rank_local_rows(self):
         def fake_all_gather(outputs, local_rows, group):
