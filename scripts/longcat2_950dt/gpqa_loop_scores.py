@@ -107,6 +107,11 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--positions", type=Path, required=True)
     cli.add_argument("--url", default="http://127.0.0.1:10086")
+    cli.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="Send only the generic history, with input logprobs disabled.",
+    )
     args = cli.parse_args()
     manifest = json.loads(args.positions.read_text())
     histories, marks = load_histories(args.positions.parent, manifest)
@@ -143,9 +148,11 @@ def main():
             raise SystemExit(
                 f"CAPACITY {key}={value} input_tokens={length}; no generate requests sent"
             )
-    out = args.positions.parent / ("prefill_scores_" + uuid.uuid4().hex[:12])
+    mode = "prefill_baseline" if args.baseline_only else "prefill_scores"
+    out = args.positions.parent / (mode + "_" + uuid.uuid4().hex[:12])
     out.mkdir()
-    for name, ids in histories.items():
+    for name in ("generic", "control"):
+        ids = histories[name]
         rid = f"loop-score-{name}-{uuid.uuid4().hex[:12]}"
         start = marks[0] - 1
         payload = {
@@ -153,12 +160,47 @@ def main():
             "cache_salt": rid,
             "input_ids": ids,
             "sampling_params": {"max_new_tokens": 0, "temperature": 1.0},
-            "return_logprob": True,
-            "logprob_start_len": start,
-            "token_ids_logprob": [probe],
-            "top_logprobs_num": TOP_K,
+            "return_logprob": not args.baseline_only,
         }
+        if not args.baseline_only:
+            payload.update(
+                logprob_start_len=start,
+                token_ids_logprob=[probe],
+                top_logprobs_num=TOP_K,
+            )
+        history_hash = digest(ids)
+        print(
+            "REQUEST",
+            mode,
+            name,
+            f"rid={rid} tokens={len(ids)} sha256={history_hash}",
+            flush=True,
+        )
         meta = request(url + "/generate", payload)["meta_info"]
+        if args.baseline_only:
+            status = {
+                key: meta.get(key)
+                for key in ("id", "prompt_tokens", "cached_tokens", "finish_reason")
+            }
+            if (
+                status["prompt_tokens"] != len(ids)
+                or (status["finish_reason"] or {}).get("type") != "length"
+            ):
+                raise ValueError(
+                    f"baseline did not complete the full prefill: {status}"
+                )
+            report = {
+                "mode": mode,
+                "rid": rid,
+                "service": service,
+                "history_sha256": history_hash,
+                **status,
+            }
+            path = out / "generic.json"
+            publish(path, json.dumps(report, indent=2) + "\n")
+            print("BASELINE", json.dumps(status), flush=True)
+            print("REPORT", path, flush=True)
+            return
         rows = score_window(meta, ids, start, probe)
         repeat_rows = rows[marks[1] - marks[0] :]
         window = {
@@ -179,7 +221,7 @@ def main():
             "service": service,
             "url": url,
             "case": manifest[name],
-            "history_sha256": digest(ids),
+            "history_sha256": history_hash,
             "rid": rid,
             "probe": probe,
             "rows": rows,
