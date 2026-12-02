@@ -172,6 +172,7 @@ def after_graph_replay(func):
                 tmp = target.with_suffix(".tmp")
                 for key in (
                     "dense1_projection",
+                    "attn1_o_proj",
                     "gate_up_proj",
                     "act_fn",
                     "dense1_norm",
@@ -380,6 +381,10 @@ class Capture:
                     dict(router_to_cpu(params), **self.identity),
                     self.path / "dense1_norm.pt",
                 )
+        if GRAPH_DECODE and DENSE1_MATCH_MODE == "o_proj" and self.tp == 6:
+            dense1_match_hooks(
+                self, model.layers[0].self_attn[1].o_proj, stack, "attn1_o_proj"
+            )
         if DENSE1_MATCH and self.tp == 0 and len(model.layers) > 1:
             mlp = model.layers[1].mlps[1]
             if DENSE1_MATCH_MODE == "upstream":
@@ -418,6 +423,7 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
     replace_input = not graph and match.get("stage", "dense1_projection") == key
     record = {
         "pid": os.getpid(),
+        "tp": cap.tp,
         "method": type(getattr(module, "quant_method", module)).__name__,
         "weight_dtype": str(getattr(getattr(module, "weight", None), "dtype", None)),
     }

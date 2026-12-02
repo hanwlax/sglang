@@ -1,4 +1,4 @@
-"""Match L1 dense1 operator input rows on TP0 at position 4095."""
+"""Match L1 dense1 on TP0 or L0 attn1 O projection on TP6 at position 4095."""
 
 import argparse
 import json
@@ -106,12 +106,46 @@ def upstream_result(decode_rows, prefills):
     return result
 
 
+def check_o_proj(result, decode_row, natural, matched, archive):
+    if (
+        any(row["tp"] != 6 for row in (decode_row, natural, matched))
+        or decode_row["input_shape"] != [8, decode_row["input"].numel()]
+        or decode_row["output_shape"] != [8, 8192]
+        or not torch.equal(matched["original"], natural["input"])
+    ):
+        raise ValueError(
+            "wrong TP6 layout or the natural prefill input failed to repeat"
+        )
+    result["tp"] = 6
+    result["stage"] = "L0_self_attn.1.o_proj"
+    archived = archive["fp8"]["stages"]
+    result["archive_check"] = {}
+    for key, field in (("attn1.v_bmm", "input"), ("self_attn.1.o_proj", "output")):
+        p, d = natural[field].double(), decode_row[field].double()
+        witness = archived[key][6]
+        live = {"delta_rms": rms(d[:30] - p[:30]), "prefill_rms": rms(p[:30])}
+        prior = {k: witness[k] for k in live}
+        result["archive_check"][field] = {
+            "same_first30_stats": live == prior,
+            "current": live,
+            "prior": prior,
+        }
+    scale = rms(natural["input"])
+    result["full_input_relative_l2"] = (
+        result["natural_input_delta_rms"] / scale if scale else None
+    )
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--work", type=Path, required=True)
     cli.add_argument("--url", default="http://127.0.0.1:10086")
     cli.add_argument("--timeout", type=int, default=3600)
-    cli.add_argument(
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--o-proj", action="store_true", help="Match L0 attn1.o_proj on TP6"
+    )
+    modes.add_argument(
         "--upstream",
         action="store_true",
         help="Match gate_up_proj and SwiGLU in two independent prefills",
@@ -122,19 +156,32 @@ def main():
         raise ValueError("expected the verified 4096-token generic prefix")
     sha = digest(ids)
     a.label, a.tp, a.tokens, a.ids = "fp8", 8, len(ids), a.work / "prefix.json"
-    run = a.work / ("dense1_match_" + uuid.uuid4().hex[:12])
+    tp = 6 if a.o_proj else 0
+    if a.o_proj:
+        prior = slices.read(a.work / "fixed_decode" / "l0_attn1_stages.json")
+        (archive,) = (
+            r for r in prior if r["position"] == 4095 and r["prefix_sha256"] == sha
+        )
+        if archive["fp8_peak_tp"] != tp:
+            raise ValueError("expected the archived FP8 output peak on TP6")
+    experiment = "attn1_o_proj_match" if a.o_proj else "dense1_match"
+    run = a.work / (experiment + "_" + uuid.uuid4().hex[:12])
     run.mkdir()
     print("RUN", run, flush=True)
     decode.capture(a, ids, run, lengths=(len(ids),))
     dec = Path((run / "fp8-4096.path").read_text().strip())
     ranks, info, _ = decode.verify(dec, "fp8", ids)
     stages = ("gate_up_proj", "act_fn") if a.upstream else ("dense1_projection",)
-    if ranks[0]["graph_bs"] != 8 or any(k not in ranks[0] for k in stages):
-        mode = "upstream" if a.upstream else "1"
+    mode = "upstream" if a.upstream else "1"
+    if a.o_proj:
+        stages, mode = ("attn1_o_proj",), "o_proj"
+        if archive["fp8"]["model_path"] != info["model_path"]:
+            raise ValueError("different checkpoint from the archived stages")
+    if ranks[tp]["graph_bs"] != 8 or any(k not in ranks[tp] for k in stages):
         raise ValueError(
             f"expected graph_bs=8 with LONGCAT_CAPTURE_DENSE1_MATCH={mode} on startup"
         )
-    d = {stage: ranks[0][stage] for stage in stages}
+    d = {stage: ranks[tp][stage] for stage in stages}
     del ranks
     rows, paths = {}, {}
     for name in ("natural", *stages):
@@ -158,11 +205,15 @@ def main():
     else:
         stage = stages[0]
         result = analyze(d[stage], rows["natural"][stage], rows[stage][stage])
+        if a.o_proj:
+            check_o_proj(
+                result, d[stage], rows["natural"][stage], rows[stage][stage], archive
+            )
     print("MATCH", json.dumps(result, allow_nan=False))
     result.update(
         prefix_sha256=sha, decode=str(dec), prefill=paths, model=info["model_path"]
     )
-    target = run / "dense1_match.json"
+    target = run / (experiment + ".json")
     publish(target, json.dumps(result, indent=2, allow_nan=False) + "\n")
     print("REPORT", target)
 
