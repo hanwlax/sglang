@@ -434,7 +434,6 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
         else:
             return
         filename = f"{key}_TP{cap.tp}.pt"
-    replace_input = not graph and match.get("stage", "dense1_projection") == key
     record = {
         "pid": os.getpid(),
         "tp": cap.tp,
@@ -452,9 +451,14 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
         replacements = None
         if not graph:
             if DENSE1_MATCH_MODE == "o_proj_tp8_operands":
-                if match.get("stage") != "o_proj_tp8_operands":
+                if match.get("stage") == "o_proj_tp8":
+                    match = dict(
+                        match, stage=key, input=match["inputs_by_tp"].get(cap.tp)
+                    )
+                elif match.get("stage") == "o_proj_tp8_operands":
+                    replacements = match["operands_by_tp"][cap.tp]
+                else:
                     return
-                replacements = match["operands_by_tp"][cap.tp]
                 filename = f"{key}_TP{cap.tp}.pt"
             elif match.get("stage") != key:
                 return
@@ -476,6 +480,8 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
 
         token = QUANT_ROW_CAPTURE.set((module.weight, capture_quantized))
         stack.callback(QUANT_ROW_CAPTURE.reset, token)
+
+    replace_input = not graph and match.get("stage", "dense1_projection") == key
 
     def capture_input(mod, args):
         x = args[0]

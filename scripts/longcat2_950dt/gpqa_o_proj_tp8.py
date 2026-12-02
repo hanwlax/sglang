@@ -44,12 +44,7 @@ def check_rows(records, reference, baseline, selected, sha):
     return gaps
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--work", required=True, type=Path)
-    cli.add_argument("--url", default="http://127.0.0.1:10086")
-    cli.add_argument("--timeout", default=3600, type=int)
-    args = cli.parse_args()
+def capture_input_groups(args, groups):
     ids = fixed(args.work)
     if (len(ids), ids[-1]) != (4096, 444):
         raise ValueError("expected the fixed 4096-token generic history")
@@ -77,7 +72,8 @@ def main():
         "next_id": emitted[1],
         "groups": {},
     }
-    for name, selected in GROUPS.items():
+    for name in groups:
+        selected = GROUPS[name]
         spec = {
             "stage": "o_proj_tp8",
             "prefix_sha256": sha,
@@ -113,6 +109,16 @@ def main():
     out = run / "o_proj_tp8.json"
     publish(out, json.dumps(report, indent=2, allow_nan=False) + "\n")
     print("REPORT", out)
+    return run
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--work", required=True, type=Path)
+    cli.add_argument("--url", default="http://127.0.0.1:10086")
+    cli.add_argument("--timeout", default=3600, type=int)
+    args = cli.parse_args()
+    capture_input_groups(args, GROUPS)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import torch
 from gpqa_long_prefill import digest, fixed, publish
 from gpqa_o_proj_pp_repair import read_routes
 from gpqa_o_proj_scale_routes import rows
+from gpqa_o_proj_tp8 import capture_input_groups
 from gpqa_route_detail import rank_score, rms
 
 CODES = "native_code_bytes"
@@ -92,10 +93,15 @@ def endpoint_issues(tp, current, archived):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument(
+    source = cli.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--work",
+        type=Path,
+        help="collect independent natural and all-input controls on the current workers",
+    )
+    source.add_argument(
         "--run",
         type=Path,
-        required=True,
         help="original o_proj_tp8 run with natural and all8 prefills",
     )
     cli.add_argument(
@@ -107,6 +113,10 @@ def main():
     cli.add_argument("--url", default="http://127.0.0.1:10086")
     cli.add_argument("--timeout", type=int, default=3600)
     a = cli.parse_args()
+    if a.work is not None:
+        if a.inspect_decode is not None:
+            cli.error("--inspect-decode requires --run")
+        a.run = capture_input_groups(a, ("natural", "all8"))
     old = slices.read(a.run / "o_proj_tp8.json")
     work = a.run.parent
     ids = fixed(work)
@@ -142,7 +152,7 @@ def main():
     if (
         ranks[0]["graph_bs"] != 8
         or tokens != new_tokens
-        or tokens != [444, 126640]
+        or (a.work is None and tokens != [444, 126640])
         or new_info["model_path"] != model
     ):
         raise ValueError("decode witness differs")
@@ -150,7 +160,16 @@ def main():
     failures = []
     for tp, rank in enumerate(ranks):
         d = rank.get("attn1_o_proj", {})
-        issues = endpoint_issues(tp, d, old_ranks[tp].get("attn1_o_proj", {}))
+        previous = old_ranks[tp].get("attn1_o_proj", {})
+        issues = endpoint_issues(tp, d, previous)
+        if a.work is not None:
+            if d.get("pid") != previous.get("pid"):
+                issues["pid"] = "worker restarted between captures"
+            for key in (CODES, SCALES):
+                if key not in issues and (
+                    key not in previous or not torch.equal(d[key], previous[key])
+                ):
+                    issues[key] = "different between same-service decode captures"
         if issues:
             failures.append(tp)
         if issues or a.inspect_decode is not None:
@@ -177,6 +196,12 @@ def main():
         raise ValueError(
             f"decode endpoint mismatch on TP ranks {failures}; see ENDPOINT details"
         )
+    if a.work is not None:
+        for key in ("L4_moe.route_ids", "L4_moe.selection_scores"):
+            if not torch.equal(
+                old_ranks[0]["matrices"][key], ranks[0]["matrices"][key]
+            ):
+                raise ValueError(f"{key} changed between same-service decodes")
     live_ids = sorted(ranks[0]["matrices"]["L4_moe.route_ids"].tolist())
     report = {
         "source": str(a.run),
@@ -184,6 +209,18 @@ def main():
         "decode": str(dec_path),
         "arms": {},
     }
+    reference_routes = controls["prefill"][0][4]
+    all8_routes = controls["both_decode"][0][4]
+    target = {
+        "removed": sorted(set(reference_routes) - set(live_ids)),
+        "added": sorted(set(live_ids) - set(reference_routes)),
+        "all8_matches_decode": all8_routes == live_ids,
+        "all8_local_outputs_match_decode": all(
+            g == 0 for g in old["groups"]["all8"]["full_local_gap_rms_by_tp"]
+        ),
+    }
+    report["L4_target"] = target
+    print("L4_TARGET", json.dumps(target), flush=True)
     dest = out / "native_cross.json"
     for name, selected in ARMS.items():
         path = slices.capture(
