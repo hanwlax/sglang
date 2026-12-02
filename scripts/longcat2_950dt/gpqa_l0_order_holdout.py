@@ -25,15 +25,19 @@ def window(meta):
     ):
         raise ValueError(f"{pre}: different history or model")
 
+    return prefill_window(pre, meta["sha"], POSITIONS)
+
+
+def prefill_window(pre, sha, positions):
     def load(key, rank):
         path = slices.matrix_path(pre, key, rank)
         record = torch.load(path, map_location="cpu", weights_only=True)
         x = record["tensor"]
         if (
-            record["identity"]["input_hash"] != meta["sha"]
+            record["identity"]["input_hash"] != sha
             or record["mode"] != "EXTEND"
-            or record["rows"] != POSITIONS
-            or x.shape != (20, 30)
+            or record["rows"] != positions
+            or x.shape != (len(positions), 30)
             or not x.is_floating_point()
             or not torch.equal(x.double(), x.bfloat16().double())
             or not torch.isfinite(x).all()
