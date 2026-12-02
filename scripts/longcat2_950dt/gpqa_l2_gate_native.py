@@ -115,15 +115,16 @@ def analyze(run, baseline):
 
     predicted, observed, agreement, by_tp = [], [], [], {}
     for e, (path, old) in enumerate(zip(paths, old_paths, strict=True)):
-        x, y = [
-            operand(path, k, 2047, sha) for k in ("dense1.input", "mlps.1.gate_up_proj")
-        ]
+        stages = ("dense1.input", "mlps.1.gate_up_proj")
+        x, y = [operand(path, stage, 2047, sha) for stage in stages]
         if x.shape != (8, 8192) or y.shape != (8, 3072):
             raise ValueError("unexpected TP8 dense1 layout")
         agreement.append(
             {
-                k: torch.equal(v, operand(old, k, 2047, sha))
-                for k, v in (("dense1.input", x), ("gate_up", y))
+                label: torch.equal(value, operand(old, stage, 2047, sha))
+                for label, stage, value in zip(
+                    ("dense1.input", "gate_up"), stages, (x, y), strict=True
+                )
             }
         )
         part = []
