@@ -180,6 +180,7 @@ def run_streaming_38layer(
     tail_tokens: int,
     expert_chunk: int,
     report_out: Optional[Path],
+    dissect_attn: bool = False,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -433,7 +434,8 @@ def run_streaming_38layer(
             ql_f = rms_norm_fp32(qa_f, q_ln_cpu, eps)
             ql_s = rms_norm_fp32(qa_s, q_ln_cpu, eps)
             wq_b, fq_b = reader.get_linear_weight(f"{ap}.q_b_proj")
-            qf_f, qf_s = linear_fp32_and_sim(ql_f, wq_b, fq_b)
+            qf_f, _ = linear_fp32_and_sim(ql_f, wq_b, False)
+            _, qf_s = linear_fp32_and_sim(ql_s, wq_b, fq_b)
             wo, fo = reader.get_linear_weight(f"{ap}.o_proj")
             kn_cpu = k_nope_d[:, 0, :].cpu().float()
             kp_cpu = k_pe_rot_d[:, 0, :].cpu().float()
@@ -441,18 +443,33 @@ def run_streaming_38layer(
             w_kc_f = wkv_b_f32.view(num_heads, qk_nope_dim + v_dim, kv_lora_rank)[:, :qk_nope_dim, :]
             w_vc_f = wkv_b_f32.view(num_heads, qk_nope_dim + v_dim, kv_lora_rank)[:, qk_nope_dim:, :].transpose(1, 2)
 
-            def _cpu_attn_tail(qf_t: torch.Tensor, sim_o: bool) -> torch.Tensor:
-                qh = qf_t.view(-1, num_heads, qk_nope_dim + qk_rope_dim)
-                qn_a = torch.einsum("thd,hdc->thc", qh[..., :qk_nope_dim], w_kc_f)
-                _, qp_h = apply_rope_interleaved_to_half(qh[..., qk_nope_dim:], cos_tail, sin_tail)
+            def _cpu_sfa_tail(qn_a: torch.Tensor, qp_h: torch.Tensor) -> torch.Tensor:
                 lat = torch.zeros_like(qn_a)
-                for r_i in range(qh.shape[0]):
+                for r_i in range(qn_a.shape[0]):
                     vis = int(pos_tail_cpu[r_i].item()) + 1
                     idx = topk_tail[r_i].long()
                     sel = idx[(idx >= 0) & (idx < vis)]
                     logits = (qn_a[r_i] @ kn_cpu[sel].T + qp_h[r_i] @ kp_cpu[sel].T) * attn_scale
                     lat[r_i] = torch.softmax(logits, dim=-1) @ kn_cpu[sel]
-                vo = torch.einsum("thc,hcv->thv", lat, w_vc_f).reshape(-1, num_heads * v_dim)
+                return lat
+
+            def _cpu_attn_tail(qf_t: torch.Tensor, sim_o: bool, bf16_mid: bool = False) -> torch.Tensor:
+                if bf16_mid:
+                    qf_t = qf_t.to(torch.bfloat16).float()
+                qh = qf_t.view(-1, num_heads, qk_nope_dim + qk_rope_dim)
+                wkc_use = w_kc_f.to(torch.bfloat16).float() if bf16_mid else w_kc_f
+                wvc_use = w_vc_f.to(torch.bfloat16).float() if bf16_mid else w_vc_f
+                qn_a = torch.einsum("thd,hdc->thc", qh[..., :qk_nope_dim], wkc_use)
+                _, qp_h = apply_rope_interleaved_to_half(qh[..., qk_nope_dim:], cos_tail, sin_tail)
+                if bf16_mid:
+                    qn_a = qn_a.to(torch.bfloat16).float()
+                    qp_h = qp_h.to(torch.bfloat16).float()
+                lat = _cpu_sfa_tail(qn_a, qp_h)
+                if bf16_mid:
+                    lat = lat.to(torch.bfloat16).float()
+                vo = torch.einsum("thc,hcv->thv", lat, wvc_use).reshape(-1, num_heads * v_dim)
+                if bf16_mid:
+                    vo = vo.to(torch.bfloat16).float()
                 of, os_ = linear_fp32_and_sim(vo, wo, fo and sim_o)
                 return os_ if sim_o else of
 
@@ -460,13 +477,74 @@ def run_streaming_38layer(
             ref_o_s = _cpu_attn_tail(qf_s, True)
             st_f = compare_stats(o_out_d[tail_start:], ref_o_f)
             st_s = compare_stats(o_out_d[tail_start:], ref_o_s)
-            info = {
+            info: Dict[str, Any] = {
                 "fp32_rel": st_f["rel_l2"],
                 "sim_fp8_rel": st_s["rel_l2"],
                 "absmax": st_f["absmax"],
                 "idx_overlap": idx_overlap,
                 "idx_missing_local": idx_missing_local,
             }
+            if dissect_attn:
+                # Isolated per-stage error (each stage receives NPU's actual input)
+                q_lora_npu = q_lora_d[tail_start:].cpu()
+                q_b_npu = q_b_d[tail_start:].cpu()
+                q_nope_npu = q_nope_d[tail_start:].cpu()
+                q_pe_npu = q_pe_d[tail_start:].cpu()
+                q_abs_npu = q_nope_abs_d[tail_start:].cpu()
+                q_rot_npu = q_pe_rot_d[tail_start:].cpu()
+                sfa_npu = attn_out_d[tail_start:].cpu()
+                vbmm_npu = v_bmm_d[tail_start:].cpu()
+                o_npu = o_out_d[tail_start:].cpu()
+
+                qb_iso_f, qb_iso_s = linear_fp32_and_sim(q_lora_npu, wq_b, fq_b)
+                qabs_iso = torch.einsum("thd,hdc->thc", q_nope_npu.float(), w_kc_f)
+                _, qrot_iso = apply_rope_interleaved_to_half(q_pe_npu.float(), cos_tail, sin_tail)
+                sfa_iso = _cpu_sfa_tail(q_abs_npu.float(), q_rot_npu.float())
+                vbmm_iso = torch.einsum("thc,hcv->thv", sfa_npu.float(), w_vc_f).reshape(-1, num_heads * v_dim)
+                o_iso_f, o_iso_s = linear_fp32_and_sim(vbmm_npu, wo, fo)
+
+                # Also check end-to-end sim_fp8 with BF16 intermediate casts
+                _, qf_s_bf16 = linear_fp32_and_sim(ql_s.to(torch.bfloat16), wq_b, fq_b)
+                ref_o_s_bf16 = _cpu_attn_tail(qf_s_bf16, True, bf16_mid=True)
+                st_s_bf16 = compare_stats(o_npu, ref_o_s_bf16)
+
+                # Also check kv_a_proj_with_mqa -> k_nope_d isolated
+                wkva, fkva = reader.get_linear_weight(f"{ap}.kv_a_proj_with_mqa")
+                kva_f, kva_s = linear_fp32_and_sim(x_in_tail, wkva, fkva)
+                kv_ln_cpu = reader.get_raw(f"{ap}.kv_a_layernorm.weight").float() * (
+                    (hidden_size / kv_lora_rank) ** 0.5 if cfg.get("mla_scale_kv_lora", True) else 1.0
+                )
+                kl_s = rms_norm_fp32(kva_s[:, :kv_lora_rank], kv_ln_cpu, eps)
+
+                dissect = {
+                    "q_lora_fp32": compare_stats(q_lora_npu, ql_f)["rel_l2"],
+                    "q_lora_sim": compare_stats(q_lora_npu, ql_s)["rel_l2"],
+                    "k_nope_sim": compare_stats(k_nope_d[tail_start:, 0, :].cpu(), kl_s)["rel_l2"],
+                    "q_b_fp32": compare_stats(q_b_npu.reshape(-1, num_heads * (qk_nope_dim + qk_rope_dim)), qb_iso_f)["rel_l2"],
+                    "q_b_sim": compare_stats(q_b_npu.reshape(-1, num_heads * (qk_nope_dim + qk_rope_dim)), qb_iso_s)["rel_l2"],
+                    "w_kc": compare_stats(q_abs_npu, qabs_iso)["rel_l2"],
+                    "q_rope": compare_stats(q_rot_npu, qrot_iso)["rel_l2"],
+                    "sfa": compare_stats(sfa_npu, sfa_iso)["rel_l2"],
+                    "w_vc": compare_stats(vbmm_npu, vbmm_iso)["rel_l2"],
+                    "o_proj_fp32": compare_stats(o_npu, o_iso_f)["rel_l2"],
+                    "o_proj_sim": compare_stats(o_npu, o_iso_s)["rel_l2"],
+                    "e2e_fp32": st_f["rel_l2"],
+                    "e2e_sim_fp8": st_s["rel_l2"],
+                    "e2e_sim_bf16": st_s_bf16["rel_l2"],
+                }
+                info["dissect"] = dissect
+                print(
+                    f"    [DISSECT L{lid:02d}.a{s}] "
+                    f"q_lora={dissect['q_lora_sim']:.4f}(f32={dissect['q_lora_fp32']:.4f}) "
+                    f"k_nope={dissect['k_nope_sim']:.4f} "
+                    f"q_b={dissect['q_b_sim']:.4f}(f32={dissect['q_b_fp32']:.4f}) "
+                    f"w_kc={dissect['w_kc']:.4f} rope={dissect['q_rope']:.4f} "
+                    f"SFA={dissect['sfa']:.4f} w_vc={dissect['w_vc']:.4f} "
+                    f"o_proj={dissect['o_proj_sim']:.4f}(f32={dissect['o_proj_fp32']:.4f}) | "
+                    f"e2e: f32={dissect['e2e_fp32']:.4f} sim={dissect['e2e_sim_fp8']:.4f} "
+                    f"sim+bf16={dissect['e2e_sim_bf16']:.4f}",
+                    flush=True,
+                )
             return post_res_d, topk_d, info
 
         # 1) attn0
@@ -685,6 +763,7 @@ def main() -> int:
     parser.add_argument("--tail-tokens", type=int, default=2, help="Number of tail tokens to verify on CPU per layer")
     parser.add_argument("--expert-chunk", type=int, default=64, help="Max experts resident on NPU per GMM chunk")
     parser.add_argument("--report-out", type=Path, default=None, help="Optional JSON report path")
+    parser.add_argument("--dissect-attn", action="store_true", help="Print per-stage isolated attention error breakdown")
     parser.add_argument("--cpu-selftest", action="store_true", help="Run CPU self-test only")
     args = parser.parse_args()
 
@@ -709,6 +788,7 @@ def main() -> int:
         tail_tokens=args.tail_tokens,
         expert_chunk=args.expert_chunk,
         report_out=args.report_out,
+        dissect_attn=args.dissect_attn,
     )
 
 
