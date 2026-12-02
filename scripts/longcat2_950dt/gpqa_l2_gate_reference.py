@@ -1,4 +1,4 @@
-"""Replay L2 dense1 gate/up with fixed FP8 weights and archived prefill inputs."""
+"""Replay L2 dense1 gate/up with fixed checkpoint weights and archived prefill inputs."""
 
 import argparse
 import json
@@ -48,6 +48,71 @@ def project(model, files, name, inputs, rows):
     return torch.cat(output, dim=1)
 
 
+def project_int8_checkpoint(model, files, name, xs, rows):
+    prefix = f"model.layers.2.mlps.1.{name}_proj"
+    wkey, skey = prefix + ".weight", prefix + ".weight_scale"
+    with safe_open(
+        model / files.get(wkey, "model.safetensors"), framework="pt", device="cpu"
+    ) as wf:
+        weights = wf.get_slice(wkey)
+        if weights.get_shape() != [rows, xs.shape[1]]:
+            raise ValueError(f"{wkey}: unexpected weight shape")
+        keys = files.keys() if files else wf.keys()
+        dtype = weights[:1].dtype
+        scale = None
+        if dtype == torch.int8:
+            if skey not in keys or any(
+                prefix + suffix in keys
+                for suffix in (
+                    ".input_scale",
+                    ".weight_zero_point",
+                    ".input_zero_point",
+                    ".bias",
+                )
+            ):
+                raise ValueError(
+                    f"{prefix}: expected symmetric dynamic W8A8 without bias"
+                )
+            with safe_open(
+                model / files.get(skey, "model.safetensors"),
+                framework="pt",
+                device="cpu",
+            ) as sf:
+                scale = sf.get_tensor(skey)
+            if scale.shape not in ((rows,), (rows, 1)) or not scale.is_floating_point():
+                raise ValueError(
+                    f"{skey}: expected one floating-point scale per output"
+                )
+            scale = checked(scale.double()).reshape(rows, 1)
+            if (scale <= 0).any():
+                raise ValueError(f"{skey}: invalid scale")
+            # CPU reference for symmetric per-token dynamic quantization.
+            step = xs.float().abs().amax(dim=1, keepdim=True) / 127
+            codes = (
+                (xs.float() / torch.where(step == 0, 1.0, step))
+                .round()
+                .clamp(-127, 127)
+            )
+            quantized = codes.double() * step.double()
+            scheme = "per_token_int8_input_per_channel_int8_weight_cpu_reference"
+        elif dtype in (torch.bfloat16, torch.float16) and not any(
+            prefix + suffix in keys
+            for suffix in (".weight_scale", ".weight_scale_inv", ".bias")
+        ):
+            quantized = xs
+            scheme = f"floating_weight_{dtype}_unquantized_input_reference"
+        else:
+            raise ValueError(f"{prefix}: unsupported checkpoint layout ({dtype})")
+        inputs = torch.cat([xs, quantized])
+        output = []
+        for start in range(0, rows, BLOCK):
+            weight = weights[start : start + BLOCK].double()
+            if scale is not None:
+                weight *= scale[start : start + BLOCK]
+            output.append(inputs @ checked(weight).T)
+        return torch.cat(output, dim=1), scheme
+
+
 def metrics(pred, live):
     # Four input rows: natural, intervention, quantized natural, quantized intervention.
     raw = pred[1] - pred[0]
@@ -79,7 +144,10 @@ def metrics(pred, live):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
-        "--run", type=Path, required=True, help="wide FP8 L0 order replay directory"
+        "--run",
+        type=Path,
+        required=True,
+        help="wide INT8 or FP8 L0 order replay directory",
     )
     args = cli.parse_args()
     report = slices.read(args.run / "order_replay.json")
@@ -89,14 +157,21 @@ def main():
     pos, sha = len(ids) - 1, digest(ids)
     infos = [slices.read(path / "server.json") for path in paths]
     model = Path(infos[0]["model_path"])
+    decode_parts = Path(report["decode"]).name.split("-", 2)
+    if (
+        len(decode_parts) != 3
+        or decode_parts[0] != "lcdecode"
+        or decode_parts[1] not in ("fp8", "int8")
+    ):
+        raise ValueError("unexpected decode archive name")
+    label = decode_parts[1]
     if (
         str(model) != infos[1]["model_path"]
         or sha != report["prefix_sha256"]
         or ids != slices.read(paths[1] / "request.json")["input_ids"]
         or (pos, wide["position"], wide["tp"]) != (2047, 2047, 8)
-        or not Path(report["decode"]).name.startswith("lcdecode-fp8-")
     ):
-        raise ValueError("expected a paired full-width FP8 replay at position 2047")
+        raise ValueError("expected a paired full-width replay at position 2047")
     index = model / "model.safetensors.index.json"
     files = slices.read(index)["weight_map"] if index.exists() else {}
     xs, halves = [], []
@@ -111,12 +186,21 @@ def main():
             raise ValueError("unexpected replicated input or TP gate/up layout")
         xs.append(x[0])
         halves.append(gu.chunk(2, dim=1))
-    inputs = torch.stack(xs + [activation_reference(x)[0] for x in xs])
+    inputs = (
+        torch.stack(xs + [activation_reference(x)[0] for x in xs])
+        if label == "fp8"
+        else torch.stack(xs)
+    )
     results = {}
     for i, name in enumerate(("gate", "up")):
         live = torch.stack([pair[i].flatten() for pair in halves])
-        pred = project(model, files, name, inputs, live.shape[1])
-        result = metrics(pred, live)
+        if label == "fp8":
+            result = metrics(project(model, files, name, inputs, live.shape[1]), live)
+        else:
+            pred, scheme = project_int8_checkpoint(
+                model, files, name, inputs, live.shape[1]
+            )
+            result = {**metrics(pred, live), "reference_scheme": scheme}
         if not math.isclose(
             result["live_delta_rms"], wide["stages"][name]["delta_rms"], rel_tol=1e-12
         ):
