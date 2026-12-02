@@ -405,5 +405,133 @@ class TestLongcatFlashNpuWeightLoading(CustomTestCase):
                     )
 
 
+class TestNpuArch35Bf16BlockFp8Modules(CustomTestCase):
+    def _make_fp8_config(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        return Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+
+    def _make_linear_module(self):
+        gen = torch.Generator().manual_seed(23)
+        module = torch.nn.Module()
+        w = (torch.randn(128, 256, generator=gen) * 0.5).to(torch.float8_e4m3fn)
+        s = torch.rand(1, 2, generator=gen) * 0.01 + 0.002
+        module.weight = torch.nn.Parameter(w, requires_grad=False)
+        module.weight_scale_inv = torch.nn.Parameter(s, requires_grad=False)
+        return module
+
+    def test_default_env_keeps_native_npu_block_fp8(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8
+
+        cfg = self._make_fp8_config()
+        with (
+            patch.object(fp8, "is_npu_arch35", return_value=True),
+            envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.override(False),
+            envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.override(""),
+        ):
+            method = fp8.Fp8LinearMethod(cfg, prefix="model.layers.0.self_attn.0.o_proj")
+            self.assertTrue(method.use_npu_block_fp8)
+            self.assertFalse(method.npu_block_fp8_as_bf16)
+            layer = self._make_linear_module()
+            method.process_weights_after_loading_block_quant(layer)
+            self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+            self.assertIsNotNone(layer.weight_scale_inv)
+
+    def test_o_proj_pattern_dequantizes_and_runs_bf16_linear(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8
+        from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+
+        cfg = self._make_fp8_config()
+        with (
+            patch.object(fp8, "is_npu_arch35", return_value=True),
+            envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.override(False),
+            envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.override("o_proj"),
+        ):
+            m_o = fp8.Fp8LinearMethod(cfg, prefix="model.layers.3.self_attn.1.o_proj")
+            m_q = fp8.Fp8LinearMethod(cfg, prefix="model.layers.3.self_attn.1.q_b_proj")
+            self.assertTrue(m_o.npu_block_fp8_as_bf16)
+            self.assertFalse(m_q.npu_block_fp8_as_bf16)
+
+            layer = self._make_linear_module()
+            expected_w = block_quant_dequant(
+                layer.weight.data, layer.weight_scale_inv.data, [128, 128], torch.bfloat16
+            )
+            m_o.process_weights_after_loading_block_quant(layer)
+            # Idempotent if called again.
+            m_o.process_weights_after_loading_block_quant(layer)
+            self.assertEqual(layer.weight.dtype, torch.bfloat16)
+            self.assertIsNone(layer.weight_scale_inv)
+            torch.testing.assert_close(layer.weight.data, expected_w, rtol=0, atol=0)
+
+            x = torch.randn(4, 256, dtype=torch.bfloat16)
+            out = m_o.apply(layer, x)
+            expected_out = torch.nn.functional.linear(x, expected_w)
+            torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+
+    def test_self_attn_pattern_skips_kv_b_proj(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8
+
+        cfg = self._make_fp8_config()
+        with (
+            patch.object(fp8, "is_npu_arch35", return_value=True),
+            envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.override(False),
+            envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.override("self_attn"),
+        ):
+            for matched in (
+                "model.layers.0.self_attn.0.fused_qkv_a_proj_with_mqa",
+                "model.layers.0.self_attn.0.q_b_proj",
+                "model.layers.0.self_attn.0.o_proj",
+                "model.layers.0.self_attn.0.indexer.wq_b",
+                "model.layers.0.self_attn.0.indexer.wk",
+                "model.decoder.self_attn.o_proj",
+            ):
+                self.assertTrue(
+                    fp8.Fp8LinearMethod(cfg, prefix=matched).npu_block_fp8_as_bf16,
+                    matched,
+                )
+            for skipped in (
+                "model.layers.0.self_attn.0.kv_b_proj",
+                "model.decoder.self_attn.kv_b_proj",
+                "model.layers.0.mlps.0.gate_up_proj",
+            ):
+                self.assertFalse(
+                    fp8.Fp8LinearMethod(cfg, prefix=skipped).npu_block_fp8_as_bf16,
+                    skipped,
+                )
+
+    def test_comma_separated_patterns(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8
+
+        cfg = self._make_fp8_config()
+        with (
+            patch.object(fp8, "is_npu_arch35", return_value=True),
+            envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.override(False),
+            envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.override("o_proj, q_b_proj"),
+        ):
+            self.assertTrue(
+                fp8.Fp8LinearMethod(
+                    cfg, prefix="model.layers.0.self_attn.0.o_proj"
+                ).npu_block_fp8_as_bf16
+            )
+            self.assertTrue(
+                fp8.Fp8LinearMethod(
+                    cfg, prefix="model.layers.0.self_attn.0.q_b_proj"
+                ).npu_block_fp8_as_bf16
+            )
+            self.assertFalse(
+                fp8.Fp8LinearMethod(
+                    cfg, prefix="model.layers.0.self_attn.0.fused_qkv_a_proj_with_mqa"
+                ).npu_block_fp8_as_bf16
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

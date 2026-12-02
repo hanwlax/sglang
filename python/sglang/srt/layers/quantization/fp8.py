@@ -411,7 +411,7 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
-            return Fp8LinearMethod(self)
+            return Fp8LinearMethod(self, prefix=prefix)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
@@ -522,8 +522,11 @@ class Fp8LinearMethod(LinearMethodBase):
         quant_config: The quantization config.
     """
 
-    def __init__(self, quant_config: Union[Fp8Config, W4AFp8Config]):
+    def __init__(
+        self, quant_config: Union[Fp8Config, W4AFp8Config], prefix: str = ""
+    ):
         self.quant_config = quant_config
+        self.prefix = prefix
         self.cutlass_fp8_supported = cutlass_fp8_supported()
 
         # For GPUs that lack FP8 hardware support, we can leverage the Marlin
@@ -556,6 +559,18 @@ class Fp8LinearMethod(LinearMethodBase):
             and self.weight_block_size == [128, 128]
             and getattr(self.quant_config, "scale_fmt", None) != "ue8m0"
             and not envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
+        )
+        bf16_modules = (
+            envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.get()
+            if self.use_npu_block_fp8
+            else ()
+        )
+        # Skip kv_b_proj: NPU MLA already dequantizes it into BF16 w_kc / w_vc
+        # derived weights and never calls kv_b_proj.apply() in absorbed mode.
+        self.npu_block_fp8_as_bf16 = (
+            bool(bf16_modules)
+            and self.prefix.rsplit(".", 1)[-1] != "kv_b_proj"
+            and any(pat in self.prefix for pat in bf16_modules)
         )
         self.w8a8_block_fp8_linear = None
         self.w8a8_mxfp8_linear = None
@@ -776,6 +791,24 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         if self.use_npu_block_fp8:
+            if self.npu_block_fp8_as_bf16 and layer.weight.dtype != torch.bfloat16:
+                from sglang.srt.layers.quantization.fp8_utils import (
+                    block_quant_dequant,
+                )
+                from sglang.srt.utils.log_utils import print_info_once
+
+                bf16_weight = block_quant_dequant(
+                    layer.weight.data,
+                    layer.weight_scale_inv.data.to(torch.float32),
+                    self.weight_block_size,
+                    torch.bfloat16,
+                ).contiguous()
+                layer.weight = Parameter(bf16_weight, requires_grad=False)
+                layer.weight_scale_inv = None
+                print_info_once(
+                    "Dequantizing NPU arch35 block-FP8 linear layers matching "
+                    f"{envs.SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES.get()} to BF16."
+                )
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
         use_deepgemm_runner = (
@@ -1480,6 +1513,16 @@ class Fp8LinearMethod(LinearMethodBase):
 
         if self.block_quant:
             if self.use_npu_block_fp8:
+                if self.npu_block_fp8_as_bf16:
+                    x_in = (
+                        x
+                        if x.dtype == layer.weight.dtype
+                        else x.to(layer.weight.dtype)
+                    )
+                    b_in = (
+                        bias.to(layer.weight.dtype) if bias is not None else None
+                    )
+                    return F.linear(x_in, layer.weight, b_in)
                 return self.w8a8_block_fp8_linear(
                     input=x,
                     weight=layer.weight,

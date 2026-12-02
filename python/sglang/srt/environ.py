@@ -1254,6 +1254,11 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # Comma-separated module prefix substrings (e.g. "o_proj" or "self_attn")
+    # whose 128x128 FP32-scale block-FP8 linear weights are dequantized to BF16
+    # at load time on Ascend arch35 to run BF16 GEMM (skipping online 1x128 FP8
+    # activation quantization). Empty keeps native block-FP8 GEMMs everywhere.
+    SGLANG_NPU_ARCH35_BF16_BLOCK_FP8_MODULES = EnvTuple(())
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
