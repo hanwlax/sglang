@@ -16,6 +16,18 @@ ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
 GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
 ROUTE_DETAIL = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_ROUTE_DETAIL") == "1"
 ROUTER_REPLAY = ROUTE_DETAIL and os.environ.get("LONGCAT_CAPTURE_ROUTER_REPLAY") == "1"
+UPSTREAM_REPLAY = (
+    ROUTER_REPLAY and os.environ.get("LONGCAT_CAPTURE_UPSTREAM_REPLAY") == "1"
+)
+UPSTREAM_ROWS = frozenset(
+    {
+        "L3_moe.input",
+        "L3_moe.branch_with_identity",
+        "L3_layer.output",
+        "L4_attn0.input.residual",
+        "L4_moe.input.residual",
+    }
+)
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
@@ -47,6 +59,9 @@ class GraphSlices:
         ):
             return
         key = f"L{self.layer}_{stage}"
+        if UPSTREAM_REPLAY and self.tp == 0 and key in UPSTREAM_ROWS:
+            self.buffers["shapes"][key + ".wide"] = list(value.shape)
+            self.buffers["matrices"][key + ".wide"] = value.detach()[0].clone()
         self.buffers["shapes"][key] = list(value.shape)
         cols = value.shape[-1] if stage == "moe.selection_scores" else 30
         self.buffers["matrices"][key] = value.detach()[0].reshape(-1)[:cols].clone()
@@ -187,6 +202,18 @@ class Capture:
         self.stages[key] = {"shape": shape, "rows": rows}
         if not rows:
             return
+        if (
+            UPSTREAM_REPLAY
+            and key in UPSTREAM_ROWS
+            and high == self.count
+            and (n != self.count or self.tp == 0)
+        ):
+            self.write(
+                key + ".wide",
+                value.detach()[-1:].to(device="cpu", copy=True),
+                [self.count - 1],
+                shape,
+            )
         cols = shape[-1] if stage == "moe.selection_scores" else 30
         window = value.detach()[low - start : high - start].reshape(len(rows), -1)[
             :, :cols
@@ -308,6 +335,8 @@ class Capture:
                     self.write(real_key, physical, rows, list(value.shape))
 
     def hooks(self, model, stack):
+        if UPSTREAM_REPLAY and len(model.layers) > 4:
+            self.router_norm = model.layers[4].post_attention_layernorm[0]
         # Only modules with a token-major output. Expert-sorted buffers require a
         # different row map and must never pass through this generic hook.
         for layer in model.layers:
@@ -366,6 +395,9 @@ def capture_router(moe, x, logits):
         "correction_bias": config.correction_bias,
         "scoring_func": config.scoring_func,
     }
+    if UPSTREAM_REPLAY:
+        record["norm_weight"] = cap.router_norm.weight
+        record["norm_eps"] = cap.router_norm.variance_epsilon
     if graph:
         # Only the two row clones execute on replay. Copy static parameters to
         # host after a matching diagnostic request has actually replayed.

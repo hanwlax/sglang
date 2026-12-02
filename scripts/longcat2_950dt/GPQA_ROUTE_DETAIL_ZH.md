@@ -62,3 +62,28 @@ python3 -u "$T/gpqa_route_detail.py" capture --work "$D" | tee "$LOG" &&
 每侧采 L4 router 的一行完整输入和原始 logits，各存一份实际加载的 classifier 权重、可选 bias 和选路校正 bias。仅在对应 rank 写盘。CPU 回放先核验 8 个 rank、位置、前缀、原 30 通道切片和两侧参数。回传本轮 `ROUTE 4`、`REFERENCE`、`REPORT`；`router_replay.json` 同时包含本轮分数排名。
 
 用三项**带符号的分数差**解读 570（以及本轮实际换入/换出专家）。`input_term` 用同一份 FP64 线性投影、softmax 和选路 bias，分别计算两侧真实输入的选择分数后作差。`logits_residual_term` 将参考 logits 换为两侧实测 logits 后所增加的差值。`scoring_residual_term` 是再换成两侧实际选择分数增加的差值。三项之和等于 `observed_delta`。同时看每侧 residual 和参考排名，避免两侧误差相消；若投影残差显著，后续才需冻结同一输入做两种设备执行形状的对照。此处是 CPU 数学参考，结论范围为该固定位置。
+
+## L3 分支和 L4 attention 对专家分数的全宽对照
+
+需拉取带 `LONGCAT_CAPTURE_UPSTREAM_REPLAY` 的版本。保留前四个探针开关，在原 FP8 launcher 启动 Python 之前再加两行，然后重启一次，沿用相同八层权重、图、chunk 和并行配置：
+
+```bash
+export LONGCAT_CAPTURE_UPSTREAM_REPLAY=1
+python3 -c 'from sglang.srt.models import longcat_slices as s; print(s.__file__, s.UPSTREAM_REPLAY, flush=True); assert s.UPSTREAM_REPLAY'
+```
+
+在服务就绪后独占、串行执行：
+
+```bash
+T=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/scripts/longcat2_950dt
+D=/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices/gpqa_generic_2048_4096
+set -o pipefail
+LOG=$(mktemp "$D/upstream_XXXXXXXX.log")
+python3 -u "$T/gpqa_route_detail.py" capture --work "$D" 2>&1 | tee "$LOG" &&
+  RUN=$(awk '$1 == "RUN" {print $2}' "$LOG") &&
+  python3 -u "$T/gpqa_router_replay.py" upstream --work "$D" --run "$RUN" 2>&1 | tee -a "$LOG"
+```
+
+回传 `VERIFIED DECODE`、`ROUTE 3`、`ROUTE 4`、`WIDE` 和最后的 `REPORT`。目标行补采 L3 MoE 输入、含 identity 的分支、L3 输出、L4 attention 输入残差和 MoE 输入残差的完整隐藏维。参考计算使用从两侧核对过的 L4 post-attention RMSNorm 与 router 参数。先比较 `endpoints` 两侧观测/参考的排名与误差、`sum_of_shifts_error_rms`；端点参考若无法复现实际换位，混合输入结果只供参考模型分析。对于基线接近第 12 名的专家，也要结合端点误差和本轮分差解读越界。
+
+`experiments` 将一个分量的 decode − prefill 变化加到完整 prefill 残差，再从完整 decode 残差撤回同一变化，分别重算归一化和全部 896 个分数。报告分数变化、反事实分数和排名。`L3_moe_total` 同时包含 identity 和其余 MoE；`L3_moe_minus_identity` 含分支合并舍入。`L3_output_minus_moe` 含其余分支、残差及合并舍入。`L3_to_L4_handoff` 核对跨层连接。`L4_attn0_residual_increment` 覆盖 attention 前后的整个残差更新。这些是固定其他实测分量的 CPU 干预，不能把非线性的分数效应直接相加或外推到自然生成轨迹。

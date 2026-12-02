@@ -108,7 +108,7 @@ def replay(pre, dec, pre_scores, dec_scores, watched):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("scores", "replay"))
+    parser.add_argument("mode", choices=("scores", "replay", "upstream"))
     parser.add_argument(
         "--work", type=Path, required=True, help="directory with prefix.json"
     )
@@ -151,7 +151,7 @@ def main():
         )
         for i, result in changes["experts"].items():
             print("SCORE", layer, i, json.dumps(result))
-        if layer != 4 or args.mode != "replay":
+        if layer != 4 or args.mode == "scores":
             continue
         path = pre / "router_L4.pt"
         if not path.exists() or "router_replay" not in ranks[0]:
@@ -179,7 +179,13 @@ def main():
                     )
         out["replay"] = replay(p, d, ps, ds, watched)
         print("REFERENCE", json.dumps(out["replay"]))
-    target = args.run / f"router_{args.mode}.json"
+        if args.mode == "upstream":
+            from gpqa_router_counterfactual import analyze
+
+            out["counterfactual"] = analyze(p, d, pv, dv, ps, ds, watched)
+            print("WIDE", json.dumps(out["counterfactual"], allow_nan=False))
+    name = "router_counterfactual" if args.mode == "upstream" else f"router_{args.mode}"
+    target = args.run / f"{name}.json"
     publish(target, json.dumps(out, indent=2, allow_nan=False) + "\n")
     print("REPORT", target)
 
