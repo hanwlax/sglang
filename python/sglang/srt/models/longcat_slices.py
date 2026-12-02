@@ -423,11 +423,15 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
     if not graph and (cap.count != 4096 or not spec.is_file()):
         return
     match = None if graph else torch.load(spec, map_location="cpu", weights_only=True)
+    output_override = None
     filename = f"{key}.pt"
     if not graph and DENSE1_MATCH_MODE == "o_proj_tp8" and key == "attn1_o_proj":
-        if match.get("stage") != "o_proj_tp8":
+        if match.get("stage") == "o_proj_tp8_output":
+            output_override = match["outputs_by_tp"][cap.tp]
+        elif match.get("stage") == "o_proj_tp8":
+            match = dict(match, stage=key, input=match["inputs_by_tp"].get(cap.tp))
+        else:
             return
-        match = dict(match, stage=key, input=match["inputs_by_tp"].get(cap.tp))
         filename = f"{key}_TP{cap.tp}.pt"
     replace_input = not graph and match.get("stage", "dense1_projection") == key
     record = {
@@ -461,6 +465,17 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
 
     def capture_output(mod, args, out):
         y = out[0] if isinstance(out, tuple) else out
+        if output_override is not None:
+            if (
+                y.ndim != 2
+                or y.shape[0] != cap.count
+                or output_override.shape != y[row].shape
+                or output_override.dtype != y.dtype
+            ):
+                raise ValueError("O projection output row layout or dtype differs")
+            record["original_output"] = y[row].detach().clone()
+            y = y.clone()
+            y[row].copy_(output_override)
         record["output_shape"] = list(y.shape)
         record["output"] = y[row].detach().clone()
         if graph:
@@ -470,6 +485,8 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
                 dict(router_to_cpu(record), **cap.identity),
                 cap.path / filename,
             )
+        if output_override is not None:
+            return (y, *out[1:]) if isinstance(out, tuple) else y
 
     stack.callback(module.register_forward_pre_hook(capture_input).remove)
     stack.callback(module.register_forward_hook(capture_output).remove)

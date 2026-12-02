@@ -14,7 +14,7 @@ PREFIX = "model.layers.0.self_attn.1.o_proj"
 BLOCK = 128
 
 
-def weight_shard(model):
+def weight_shard(model, tp=6):
     index = model / "model.safetensors.index.json"
     files = json.loads(index.read_text())["weight_map"] if index.exists() else None
     values = []
@@ -29,7 +29,7 @@ def weight_shard(model):
             if data.get_shape() != [width, width]:
                 raise ValueError(f"unexpected checkpoint shape for {key}")
             local = width // 8
-            value = data[:, 6 * local : 7 * local]
+            value = data[:, tp * local : (tp + 1) * local]
             if value.dtype != dtype:
                 raise ValueError(
                     f"unexpected checkpoint dtype for {key}: {value.dtype}"
