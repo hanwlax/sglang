@@ -8,10 +8,64 @@ import activation_slices as slices
 from gpqa_block_updates import RESIDUALS, split_update
 from gpqa_dense1_trace import hidden
 from gpqa_long_prefill import digest
-from gpqa_route_detail import pre_row, rms
+from gpqa_route_detail import checked, pre_row, rms
+from gpqa_router_upstream import projection
 
 
-def summarize(report, label):
+def expert_outputs(path, layer, pos, sha):
+    def row(key):
+        return pre_row(path, f"L{layer}_moe.{key}", pos, sha)
+
+    ids, weights = row("route_ids"), checked(row("route_weights")).double()
+    if (
+        ids.shape != (12,)
+        or ids.is_floating_point()
+        or len(set(ids.tolist())) != 12
+        or ids.min() < 0
+        or ids.max() >= 896
+        or weights.shape != ids.shape
+    ):
+        raise ValueError(f"L{layer}: invalid route")
+    source = hidden(row("input"))
+    return {
+        i: (w, source if i >= 768 else hidden(row(f"expert{i}.w2")))
+        for i, w in zip(ids.tolist(), weights, strict=True)
+    }
+
+
+def expert_split(before, after, branches, update):
+    # Split the common experts' w*y product symmetrically between its endpoints.
+    terms = {
+        key: update.new_zeros(update.shape)
+        for key in ("removed", "added", "common_weights", "common_outputs")
+    }
+    for i in before.keys() - after.keys():
+        w, y = before[i]
+        terms["removed"] -= w * y
+    for i in after.keys() - before.keys():
+        w, y = after[i]
+        terms["added"] += w * y
+    for i in sorted(before.keys() & after.keys()):
+        w0, y0 = before[i]
+        w1, y1 = after[i]
+        terms["common_weights"] += (w1 - w0) * (y0 + y1) / 2
+        terms["common_outputs"] += (y1 - y0) * (w0 + w1) / 2
+    branch_delta = branches[1] - branches[0]
+    terms["closure"] = branch_delta - sum(terms.values())
+    return {
+        "removed": sorted(before.keys() - after.keys()),
+        "added": sorted(after.keys() - before.keys()),
+        "endpoint_error_rms": [
+            rms(branch - sum(w * y for w, y in experts.values()))
+            for branch, experts in zip(branches, (before, after), strict=True)
+        ],
+        "branch_shift_rms": rms(branch_delta),
+        "along_branch_shift": projection(terms, branch_delta),
+        "along_layer_update_shift": projection(terms, update),
+    }
+
+
+def summarize(report, label, experts=False):
     p = Path(report["natural"])
     arm = report["arms"]["decode_order"]
     m = Path(arm["path"])
@@ -84,6 +138,22 @@ def summarize(report, label):
                 }
             ),
         )
+        if experts and layer in (2, 7):
+            update = (after["layer.output"] - after["layer.input"]) - (
+                before["layer.output"] - before["layer.input"]
+            )
+            split = expert_split(
+                expert_outputs(p, layer, len(ids) - 1, sha),
+                expert_outputs(m, layer, len(ids) - 1, sha),
+                (before["moe.branch_with_identity"], after["moe.branch_with_identity"]),
+                update,
+            )
+            if (
+                split["removed"] != route["natural_to_matched_removed"]
+                or split["added"] != route["natural_to_matched_added"]
+            ):
+                raise ValueError(f"L{layer}: expert rows disagree with replay report")
+            print("EXPERT_SPLIT", label, layer, json.dumps(split))
 
 
 def main():
@@ -92,14 +162,17 @@ def main():
         cli.add_argument(
             f"--{label}", type=Path, required=True, help="replay run directory"
         )
+    cli.add_argument(
+        "--experts", action="store_true", help="Decompose sampled L2/L7 MoE shifts"
+    )
     args = cli.parse_args()
     reports = {
-        k: slices.read(path / "order_replay.json") for k, path in vars(args).items()
+        k: slices.read(getattr(args, k) / "order_replay.json") for k in ("int8", "fp8")
     }
     if any(reports["int8"][k] != reports["fp8"][k] for k in ("prefix_sha256", "tree")):
         raise ValueError("expected identical token history and intervention tree")
     for label, report in reports.items():
-        summarize(report, label)
+        summarize(report, label, args.experts)
 
 
 if __name__ == "__main__":
