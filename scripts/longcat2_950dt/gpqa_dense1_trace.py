@@ -39,14 +39,15 @@ def split(side):
 def local_pair(pre, rank, key, pos, sha):
     # Column-parallel gate/activation and row-parallel down partials are local
     # to a weight shard. Only pair the same TP rank and the same logical row.
-    path = slices.matrix_path(pre, key, 0)
+    tp = rank["tp"]
+    path = slices.matrix_path(pre, key, tp)
     if not path.exists() or key not in rank["matrices"]:
-        return {"status": "no_paired_tp0_row"}
+        return {"status": f"no_paired_tp{tp}_row"}
     data = torch.load(path, map_location="cpu", weights_only=True)
     if data["mode"] != "EXTEND" or data["identity"]["input_hash"] != sha:
         raise ValueError(f"wrong provenance: {path}")
     if pos not in data["rows"]:
-        return {"status": "no_paired_tp0_row"}
+        return {"status": f"no_paired_tp{tp}_row"}
     if data["shape"][1:] != rank["shapes"][key][1:]:
         return {"status": "different_channel_layout"}
     p = data["tensor"][data["rows"].index(pos)]
