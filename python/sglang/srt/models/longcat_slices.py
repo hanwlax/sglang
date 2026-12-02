@@ -40,6 +40,18 @@ if L3_RESIDUALS:
             "L3_dense1.input.residual",
         }
     )
+DENSE1_RESIDUAL = GRAPH_DECODE and DENSE1_MATCH_MODE == "residual"
+WIDE_ROWS = UPSTREAM_ROWS if UPSTREAM_REPLAY else frozenset()
+if DENSE1_RESIDUAL:
+    WIDE_ROWS = WIDE_ROWS.union(
+        {
+            "L1_layer.input",
+            "L1_moe.input.residual",
+            "L1_attn1.input.residual",
+            "L1_dense1.input.residual",
+            "L1_dense1.input",
+        }
+    )
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
@@ -71,7 +83,7 @@ class GraphSlices:
         ):
             return
         key = f"L{self.layer}_{stage}"
-        if UPSTREAM_REPLAY and self.tp == 0 and key in UPSTREAM_ROWS:
+        if self.tp == 0 and key in WIDE_ROWS:
             self.buffers["shapes"][key + ".wide"] = list(value.shape)
             self.buffers["matrices"][key + ".wide"] = value.detach()[0].clone()
         self.buffers["shapes"][key] = list(value.shape)
@@ -158,7 +170,12 @@ def after_graph_replay(func):
                     "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
                 }
                 tmp = target.with_suffix(".tmp")
-                for key in ("dense1_projection", "gate_up_proj", "act_fn"):
+                for key in (
+                    "dense1_projection",
+                    "gate_up_proj",
+                    "act_fn",
+                    "dense1_norm",
+                ):
                     if key in buf:
                         data[key] = router_to_cpu(buf[key])
                 if "mc2" in buf:
@@ -218,8 +235,7 @@ class Capture:
         if not rows:
             return
         if (
-            UPSTREAM_REPLAY
-            and key in UPSTREAM_ROWS
+            key in WIDE_ROWS
             and high == self.count
             and (n != self.count or self.tp == 0)
         ):
@@ -350,6 +366,20 @@ class Capture:
                     self.write(real_key, physical, rows, list(value.shape))
 
     def hooks(self, model, stack):
+        if DENSE1_RESIDUAL and self.tp == 0 and len(model.layers) > 1:
+            norm = model.layers[1].post_attention_layernorm[1]
+            params = {
+                "weight": norm.weight.detach(),
+                "eps": norm.variance_epsilon,
+                "pid": os.getpid(),
+            }
+            if isinstance(self, GraphSlices):
+                self.buffers["dense1_norm"] = params
+            else:
+                torch.save(
+                    dict(router_to_cpu(params), **self.identity),
+                    self.path / "dense1_norm.pt",
+                )
         if DENSE1_MATCH and self.tp == 0 and len(model.layers) > 1:
             mlp = model.layers[1].mlps[1]
             if DENSE1_MATCH_MODE == "upstream":
