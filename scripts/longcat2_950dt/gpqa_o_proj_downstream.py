@@ -55,6 +55,45 @@ def routing(triples, layer):
     }
 
 
+def compare_layers(pre, matched, matrices, pos, sha):
+    def triples(key):
+        return (
+            pre_row(pre, key, pos, sha),
+            pre_row(matched, key, pos, sha),
+            matrices[key],
+        )
+
+    layers = []
+    for layer in range(decode.LAYERS):
+        row = {
+            "layer": layer,
+            "route": routing(triples, layer),
+            "output_first30": distances(
+                *(hidden(x) for x in triples(f"L{layer}_layer.output"))
+            ),
+        }
+        score_key = f"L{layer}_moe.selection_scores"
+        if layer in (3, 4) and score_key in matrices:
+            row["ranks"] = {}
+            route_ids = triples(f"L{layer}_moe.route_ids")
+            for label, scores, selected in zip(
+                ("natural", "matched", "decode"),
+                triples(score_key),
+                route_ids,
+                strict=True,
+            ):
+                if not cutoff(scores, selected.tolist())["topk_valid"]:
+                    raise ValueError(
+                        "captured scores do not explain the selected experts"
+                    )
+                row["ranks"][label] = {
+                    i: rank_score(scores, i)
+                    for i in ((557, 888) if layer == 3 else (570, 784))
+                }
+        layers.append(row)
+    return layers
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--run", type=Path, required=True)
@@ -101,42 +140,9 @@ def main():
         local_changes.append(rms(after[0] - before[0]))
     print("LOCAL_SHIFT", local_changes)
 
-    def triples(key):
-        return (
-            pre_row(pre, key, pos, sha),
-            pre_row(matched, key, pos, sha),
-            ranks[0]["matrices"][key],
-        )
-
-    layers = []
-    for layer in range(decode.LAYERS):
-        row = {
-            "layer": layer,
-            "route": routing(triples, layer),
-            "output_first30": distances(
-                *(hidden(x) for x in triples(f"L{layer}_layer.output"))
-            ),
-        }
-        score_key = f"L{layer}_moe.selection_scores"
-        if layer in (3, 4) and score_key in ranks[0]["matrices"]:
-            row["ranks"] = {}
-            route_ids = triples(f"L{layer}_moe.route_ids")
-            for label, scores, selected in zip(
-                ("natural", "matched", "decode"),
-                triples(score_key),
-                route_ids,
-                strict=True,
-            ):
-                if not cutoff(scores, selected.tolist())["topk_valid"]:
-                    raise ValueError(
-                        "captured scores do not explain the selected experts"
-                    )
-                row["ranks"][label] = {
-                    i: rank_score(scores, i)
-                    for i in ((557, 888) if layer == 3 else (570, 784))
-                }
+    layers = compare_layers(pre, matched, ranks[0]["matrices"], pos, sha)
+    for row in layers:
         print("DOWNSTREAM", json.dumps(row, allow_nan=False))
-        layers.append(row)
     report = {
         "prefix_sha256": sha,
         "position": pos,

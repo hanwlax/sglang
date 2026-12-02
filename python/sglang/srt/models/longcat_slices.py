@@ -381,7 +381,10 @@ class Capture:
                     dict(router_to_cpu(params), **self.identity),
                     self.path / "dense1_norm.pt",
                 )
-        if GRAPH_DECODE and DENSE1_MATCH_MODE == "o_proj" and self.tp == 6:
+        if GRAPH_DECODE and (
+            DENSE1_MATCH_MODE == "o_proj_tp8"
+            or (DENSE1_MATCH_MODE == "o_proj" and self.tp == 6)
+        ):
             dense1_match_hooks(
                 self, model.layers[0].self_attn[1].o_proj, stack, "attn1_o_proj"
             )
@@ -420,6 +423,12 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
     if not graph and (cap.count != 4096 or not spec.is_file()):
         return
     match = None if graph else torch.load(spec, map_location="cpu", weights_only=True)
+    filename = f"{key}.pt"
+    if not graph and DENSE1_MATCH_MODE == "o_proj_tp8" and key == "attn1_o_proj":
+        if match.get("stage") != "o_proj_tp8":
+            return
+        match = dict(match, stage=key, input=match["inputs_by_tp"].get(cap.tp))
+        filename = f"{key}_TP{cap.tp}.pt"
     replace_input = not graph and match.get("stage", "dense1_projection") == key
     record = {
         "pid": os.getpid(),
@@ -459,7 +468,7 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
         else:
             torch.save(
                 dict(router_to_cpu(record), **cap.identity),
-                cap.path / f"{key}.pt",
+                cap.path / filename,
             )
 
     stack.callback(module.register_forward_pre_hook(capture_input).remove)
