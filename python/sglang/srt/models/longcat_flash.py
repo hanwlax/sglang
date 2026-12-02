@@ -337,6 +337,8 @@ class LongcatFlashMoE(nn.Module):
 
         # router_logits: (num_tokens, n_experts)
         router_logits = self.router(hidden_states)
+        if slices.ROUTER_REPLAY:
+            slices.capture_router(self, hidden_states, router_logits)
         if slices.ENABLED:
             slices.tap("moe.router_logits", router_logits)
         topk_weights, topk_idx, _ = self.topk(

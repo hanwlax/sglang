@@ -28,3 +28,37 @@ python3 -u "$T/gpqa_route_detail.py" capture --work "$D" 2>&1 | tee "$D/route_de
 `RUN` 行给出本轮目录。脚本用两个新请求对照完整 4096-token prefill 的最后一行与真实图 decode 的位置 4095、输入 token 444。原始 PT 位于 `prefill.path` 和 `fp8-4096.path` 指向的目录；结果写入本轮 `route_detail.json`。用 `python3 "$T/gpqa_route_detail.py" report --work "$D" --run "$RUN"` 可重新分析，`RUN` 取终端打印的目录。
 
 L3/L4 保存实际 top-k 输入的全部 896 个分数，报告第 12/13 名分差和进出专家两侧的名次区间（含并列）。L4 从 combine 前的 W2 输出取前 30 个通道。脚本根据有效源路由核对 MC2 专家行数，在所属专家区间用 128 通道输入特征识别该 token；行归属有歧义且 W2 值不同时报告错误。每一侧以真实路由权重重建 FFN 和 identity 之和，与同侧实际分支输出核对。`closure_over_delta` 是两侧重建残差之差的 RMS 除以实际分支差异 RMS。各组的向量可以相消，不能直接把各组 RMS 相加。
+
+## 追踪 L4 专家 570 的排名变化
+
+第一步在绿区用已有 RUN 离线分析，无需启动服务。工作树需包含 `gpqa_router_replay.py`。
+
+```bash
+T=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/scripts/longcat2_950dt
+D=/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices/gpqa_generic_2048_4096
+RUN="$D/route_detail_41491fdf5577"
+python3 "$T/gpqa_router_replay.py" scores --work "$D" --run "$RUN"
+```
+
+回传 `VERIFIED DECODE`、`SCORE 4 570`、`SCORE 4 784` 和 `REPORT`。分数差统一取 decode − prefill。`signed_delta.rank_min/max` 是该增量在全部 896 个专家中从大到小的并列名次区间；`abs_delta` 按变化的绝对值排序。报告 `router_scores.json` 保存按全局专家 ID 排列的完整增量、实际换位和两侧截点。若需解释输入对 570 升幅的贡献，再进行第二步。
+
+第二步需一次 FP8 服务重启和两条请求。保持前文的权重、并行、chunk、图和 NEXTN 配置，在同一 launcher 中原三个探针开关之后增加以下内容，重新录制 decode 图。
+
+```bash
+export LONGCAT_CAPTURE_ROUTER_REPLAY=1
+python3 -c 'from sglang.srt.models import longcat_slices as s; print(s.__file__, s.ROUTER_REPLAY, flush=True); assert s.ROUTER_REPLAY'
+```
+
+服务就绪后，用前文设置的 T 和 D 串行执行：
+
+```bash
+set -o pipefail
+LOG=$(mktemp "$D/router_replay_XXXXXXXX.log")
+python3 -u "$T/gpqa_route_detail.py" capture --work "$D" | tee "$LOG" &&
+  RUN=$(awk '$1 == "RUN" {print $2}' "$LOG") &&
+  python3 "$T/gpqa_router_replay.py" replay --work "$D" --run "$RUN"
+```
+
+每侧采 L4 router 的一行完整输入和原始 logits，各存一份实际加载的 classifier 权重、可选 bias 和选路校正 bias。仅在对应 rank 写盘。CPU 回放先核验 8 个 rank、位置、前缀、原 30 通道切片和两侧参数。回传本轮 `ROUTE 4`、`REFERENCE`、`REPORT`；`router_replay.json` 同时包含本轮分数排名。
+
+用三项**带符号的分数差**解读 570（以及本轮实际换入/换出专家）。`input_term` 用同一份 FP64 线性投影、softmax 和选路 bias，分别计算两侧真实输入的选择分数后作差。`logits_residual_term` 将参考 logits 换为两侧实测 logits 后所增加的差值。`scoring_residual_term` 是再换成两侧实际选择分数增加的差值。三项之和等于 `observed_delta`。同时看每侧 residual 和参考排名，避免两侧误差相消；若投影残差显著，后续才需冻结同一输入做两种设备执行形状的对照。此处是 CPU 数学参考，结论范围为该固定位置。

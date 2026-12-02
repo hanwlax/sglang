@@ -170,9 +170,8 @@ def decompose(p, d, pre_branch, dec_branch):
     }
 
 
-def report(work, run):
+def load_pair(work, run):
     ids = fixed(work)
-    position = len(ids) - 1
     sha = digest(ids)
     pre = Path((run / "prefill.path").read_text().strip())
     dec = Path((run / f"fp8-{len(ids)}.path").read_text().strip())
@@ -181,6 +180,13 @@ def report(work, run):
     ranks, info, emitted = decode.verify(dec, "fp8", ids)
     if slices.read(pre / "server.json")["model_path"] != info["model_path"]:
         raise ValueError("prefill and decode have different weights")
+
+    return ids, sha, pre, dec, ranks, emitted
+
+
+def report(work, run):
+    ids, sha, pre, dec, ranks, emitted = load_pair(work, run)
+    position = len(ids) - 1
 
     def pv(key):
         return pre_row(pre, key, position, sha)

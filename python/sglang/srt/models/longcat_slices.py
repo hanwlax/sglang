@@ -15,6 +15,7 @@ ROOT = Path("/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices"
 ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
 GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
 ROUTE_DETAIL = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_ROUTE_DETAIL") == "1"
+ROUTER_REPLAY = ROUTE_DETAIL and os.environ.get("LONGCAT_CAPTURE_ROUTER_REPLAY") == "1"
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
@@ -135,6 +136,8 @@ def after_graph_replay(func):
                         k: v.cpu() if isinstance(v, torch.Tensor) else v
                         for k, v in buf["mc2"].items()
                     }
+                if "router_replay" in buf:
+                    data["router_replay"] = router_to_cpu(buf["router_replay"])
                 torch.save(data, tmp)
                 tmp.replace(target)
         return result
@@ -321,6 +324,56 @@ class Capture:
                     self.save(stage, out[0] if isinstance(out, tuple) else out)
 
                 stack.callback(module.register_forward_hook(record).remove)
+
+
+def router_to_cpu(record):
+    return {
+        key: value.detach().cpu() if isinstance(value, torch.Tensor) else value
+        for key, value in record.items()
+    }
+
+
+def capture_router(moe, x, logits):
+    cap = ACTIVE.get()
+    if cap is None or cap.layer != 4:
+        return
+    graph = isinstance(cap, GraphSlices)
+    if graph:
+        if cap.tp != 0:
+            return
+        row = 0
+    else:
+        # Choose a single owner of the last logical row, including replicated layouts.
+        if x.shape[0] == cap.count:
+            owner = 0
+        elif x.shape[0] * cap.size == cap.count:
+            owner = cap.size - 1
+        else:
+            raise ValueError(f"unknown L4 router layout: {x.shape} vs {cap.count}")
+        if cap.tp != owner:
+            return
+        row = x.shape[0] - 1
+    config = moe.topk.topk_config
+    linear = moe.router.classifier
+    record = {
+        "tp": cap.tp,
+        "local_row": row,
+        "rows": x.shape[0],
+        "input": x[row].detach().clone(),
+        "logits": logits[row].detach().clone(),
+        "weight": linear.weight,
+        "bias": linear.bias,
+        "correction_bias": config.correction_bias,
+        "scoring_func": config.scoring_func,
+    }
+    if graph:
+        # Only the two row clones execute on replay. Copy static parameters to
+        # host after a matching diagnostic request has actually replayed.
+        cap.buffers["router_replay"] = record
+    else:
+        torch.save(
+            dict(router_to_cpu(record), **cap.identity), cap.path / "router_L4.pt"
+        )
 
 
 def tap(stage, value):
