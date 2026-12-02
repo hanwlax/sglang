@@ -41,17 +41,57 @@ def weight_shard(model):
     )
 
 
-def activation_reference(x):
+def activation_reference(x, scale=None):
     # Candidate for the native 1x128 dynamic block path. Validate numerically
     # against both live endpoints before interpreting differences.
     blocks = x.float().reshape(-1, BLOCK)
-    scale = blocks.abs().amax(1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
+    if scale is None:
+        scale = (
+            blocks.abs().amax(1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
+        )
     codes = (blocks / torch.where(scale == 0, 1.0, scale)).clamp(-448, 448)
     codes = codes.to(torch.float8_e4m3fn).float()
     return (codes.double() * scale.double()).flatten(), codes, scale
 
 
-def analyze(w, p, d):
+def scale_counterfactual(w, p, d, scales, quant, raw, observed):
+    # First subscript is the input endpoint, second is the source of the scale.
+    pp, dd = quant
+    pd = w @ activation_reference(p, scales[1])[0]
+    dp = w @ activation_reference(d, scales[0])[0]
+    target = dd - pp - raw
+    # Remove W*(d-p) once in each order to isolate the quantization excess.
+    orders = {
+        "input_first": {"fixed_scale_excess": dp - pp - raw, "scale_switch": dd - dp},
+        "scale_first": {"fixed_scale_excess": dd - pd - raw, "scale_switch": pd - pp},
+    }
+    symmetric = {
+        k: (orders["input_first"][k] + orders["scale_first"][k]) * 0.5
+        for k in orders["input_first"]
+    }
+
+    # A frozen scale can clip values when the other endpoint's block maximum grows.
+    def outside(x, scale):
+        blocks = x.float().reshape(-1, BLOCK)
+        ratio = blocks.abs() / torch.where(scale == 0, 1.0, scale)
+        return int(((ratio > 448) | ((scale == 0) & (blocks != 0))).sum())
+
+    return {
+        "terms_along_live_delta": projection(symmetric, observed),
+        "terms_along_quantization_excess": projection(symmetric, target),
+        "orders_along_live_delta": {
+            k: projection(terms, observed) for k, terms in orders.items()
+        },
+        "interaction_rms": rms((dd - pd) - (dp - pp)),
+        "closure_rms": rms(sum(symmetric.values()) - target),
+        "scale_prefill": scales[0].flatten().tolist(),
+        "scale_decode": scales[1].flatten().tolist(),
+        "outside_prefill_scale_at_decode": outside(d, scales[0]),
+        "outside_decode_scale_at_prefill": outside(p, scales[1]),
+    }
+
+
+def analyze(w, p, d, *, split_scale=False):
     linear, quant, rounded, live = [], [], [], []
     codes, scales, endpoints = [], [], {}
     for label, row in (("prefill", p), ("decode", d)):
@@ -69,7 +109,7 @@ def analyze(w, p, d):
             "exact_output_channels": int((rounded[-1] == live[-1]).sum()),
         }
     raw, q, cast, observed = (b - a for a, b in (linear, quant, rounded, live))
-    return {
+    result = {
         "endpoints": endpoints,
         "changed_codes_per_block": (codes[0] != codes[1]).sum(1).tolist(),
         "changed_scales": int((scales[0] != scales[1]).sum()),
@@ -84,12 +124,23 @@ def analyze(w, p, d):
             observed,
         ),
     }
+    if split_scale:
+        result["scale_split"] = scale_counterfactual(
+            w, p["input"], d["input"], scales, quant, raw, observed
+        )
+    return result
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--run", type=Path, required=True)
-    run = cli.parse_args().run
+    cli.add_argument(
+        "--split-scale",
+        action="store_true",
+        help="Replay both fixed-scale counterfactuals",
+    )
+    args = cli.parse_args()
+    run = args.run
     match = json.loads((run / "attn1_o_proj_match.json").read_text())
     pre, dec = Path(match["prefill"]["natural"]), Path(match["decode"])
     p = torch.load(pre / "attn1_o_proj.pt", map_location="cpu", weights_only=True)
@@ -117,12 +168,16 @@ def main():
             or row["weight_dtype"] != "torch.float8_e4m3fn"
         ):
             raise ValueError("unexpected projection record")
-    result = analyze(weight_shard(Path(match["model"])), p, d)
+    result = analyze(
+        weight_shard(Path(match["model"])), p, d, split_scale=args.split_scale
+    )
     if result["observed_delta_rms"] != match["full"]["natural_delta_rms"]:
         raise ValueError("live output delta differs from the match report")
     result.update(model=match["model"], prefix_sha256=match["prefix_sha256"], tp=6)
     print("REFERENCE", json.dumps(result, allow_nan=False))
-    out = run / "o_proj_reference.json"
+    out = run / (
+        "o_proj_scale_split.json" if args.split_scale else "o_proj_reference.json"
+    )
     publish(out, json.dumps(result, indent=2, allow_nan=False) + "\n")
     print("REPORT", out)
 
