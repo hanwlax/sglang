@@ -87,3 +87,9 @@ python3 -u "$T/gpqa_route_detail.py" capture --work "$D" 2>&1 | tee "$LOG" &&
 回传 `VERIFIED DECODE`、`ROUTE 3`、`ROUTE 4`、`WIDE` 和最后的 `REPORT`。目标行补采 L3 MoE 输入、含 identity 的分支、L3 输出、L4 attention 输入残差和 MoE 输入残差的完整隐藏维。参考计算使用从两侧核对过的 L4 post-attention RMSNorm 与 router 参数。先比较 `endpoints` 两侧观测/参考的排名与误差、`sum_of_shifts_error_rms`；端点参考若无法复现实际换位，混合输入结果只供参考模型分析。对于基线接近第 12 名的专家，也要结合端点误差和本轮分差解读越界。
 
 `experiments` 将一个分量的 decode − prefill 变化加到完整 prefill 残差，再从完整 decode 残差撤回同一变化，分别重算归一化和全部 896 个分数。报告分数变化、反事实分数和排名。`L3_moe_total` 同时包含 identity 和其余 MoE；`L3_moe_minus_identity` 含分支合并舍入。`L3_output_minus_moe` 含其余分支、残差及合并舍入。`L3_to_L4_handoff` 核对跨层连接。`L4_attn0_residual_increment` 覆盖 attention 前后的整个残差更新。这些是固定其他实测分量的 CPU 干预，不能把非线性的分数效应直接相加或外推到自然生成轨迹。
+
+## 拆解 L3 输出扣除 MoE 后的变化
+
+8192 通道对照 RUN `route_detail_8f82250636bc` 中，单独加入 `L3_output_minus_moe` 使 570 在参考模型中从第 87 升到第 9，撤回后从第 9 降到第 107。该 RUN 缺少拆解这项所需的四条全宽残差。沿用上一节的配置、前缀和五个开关，在 launcher 中新增 `export LONGCAT_CAPTURE_L3_RESIDUALS=1`，可用 `python3 -c 'from sglang.srt.models import longcat_slices as s; print(s.__file__, s.L3_RESIDUALS); assert s.L3_RESIDUALS'` 核对，再重启一次。
+
+复用上一节的两请求 capture 命令，取本次新 RUN，把最后回放命令的 `upstream` 改为 `l3`。回传 `VERIFIED DECODE`、`ROUTE 4`、`L3_SPLIT` 及 `REPORT`。每条试验固定其余实测分量，分别加入或撤回 L3 入层差、跨 attn0、dense0、attn1 的残差增量，以及最后 dense1 和合并的余项。先核对两端实测/参考排名、距 top‑12 的分差和父项双向换位，再读子项。分差是目标分数减去其余 895 个专家中的第 12 高分，正值表示稳居 top‑12，零值表示临界并列。子项残差向量相加可重建父项，单独干预带来的分数变化不能直接相加归因。

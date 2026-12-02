@@ -4,7 +4,7 @@ import gpqa_route_detail as detail
 import torch
 
 
-def components(get, width):
+def components(get, width, split_l3=False):
     def wide(key):
         v = detail.checked(get(key + ".wide"))
         if v.shape != (width,) or not torch.equal(v[:30], get(key)):
@@ -15,6 +15,18 @@ def components(get, width):
     output = wide("L3_layer.output")
     before = wide("L4_attn0.input.residual")
     after = wide("L4_moe.input.residual")
+    if split_l3:
+        incoming = wide("L3_layer.input")
+        post_attn0 = wide("L3_moe.input.residual")
+        post_dense0 = wide("L3_attn1.input.residual")
+        post_attn1 = wide("L3_dense1.input.residual")
+        return after, {
+            "entering_L3": incoming,
+            "across_attn0": post_attn0 - incoming,
+            "across_dense0": post_dense0 - post_attn0,
+            "across_attn1": post_attn1 - post_dense0,
+            "across_dense1_and_merge": (output - moe) - post_attn1,
+        }
     _, weights, cutoff = detail.route(get, 3)
     if not cutoff["topk_valid"]:
         raise ValueError("L3 runtime selection is inconsistent with captured scores")
@@ -28,7 +40,7 @@ def components(get, width):
     }
 
 
-def analyze(p, d, pv, dv, observed_p, observed_d, watched):
+def analyze(p, d, pv, dv, observed_p, observed_d, watched, *, split_l3=False):
     if "norm_weight" not in p or "norm_weight" not in d:
         raise ValueError(
             "upstream requires a fresh pair with LONGCAT_CAPTURE_UPSTREAM_REPLAY=1"
@@ -56,8 +68,17 @@ def analyze(p, d, pv, dv, observed_p, observed_d, watched):
             logits += bias.double()
         return detail.checked(logits.softmax(0) + correction)
 
-    pre, pre_parts = components(pv, gamma.numel())
-    dec, dec_parts = components(dv, gamma.numel())
+    def rank(scores, i):
+        stats = detail.rank_score(scores, i)
+        if split_l3:
+            others = torch.cat((scores[:i], scores[i + 1 :]))
+            stats["margin_vs_12th_other"] = (
+                scores[i] - others.topk(12).values[-1]
+            ).item()
+        return stats
+
+    pre, pre_parts = components(pv, gamma.numel(), split_l3)
+    dec, dec_parts = components(dv, gamma.numel(), split_l3)
     sp, sd = scores(pre), scores(dec)
     meta = {"channels": gamma.numel(), "endpoints": {}, "experiments": {}}
     for label, x, data, ref, observed in (
@@ -69,25 +90,38 @@ def analyze(p, d, pv, dv, observed_p, observed_d, watched):
             "max_abs_score_error": (ref - observed).abs().max().item(),
             "experts": {
                 i: {
-                    "reference": detail.rank_score(ref, i),
-                    "observed": detail.rank_score(observed, i),
+                    "reference": rank(ref, i),
+                    "observed": rank(observed, i),
                 }
                 for i in sorted(watched)
             },
         }
     shifts = {k: dec_parts[k] - pre_parts[k] for k in pre_parts}
-    meta["sum_of_shifts_error_rms"] = detail.rms((dec - pre) - sum(shifts.values()))
-    # The aggregate MoE trial overlaps the first two trials.
-    shifts["L3_moe_total"] = shifts["L3_identity"] + shifts["L3_moe_minus_identity"]
+    if split_l3:
+        # Independent parent endpoint, before adding it as an overlapping trial.
+        def non_moe(get):
+            return (
+                get("L3_layer.output.wide").double()
+                - get("L3_moe.branch_with_identity.wide").double()
+            )
+
+        parent = non_moe(dv) - non_moe(pv)
+        meta["l3_non_moe_split_error_rms"] = detail.rms(parent - sum(shifts.values()))
+        shifts["L3_output_minus_moe"] = parent
+    else:
+        meta["sum_of_shifts_error_rms"] = detail.rms((dec - pre) - sum(shifts.values()))
+        # The aggregate MoE trial overlaps the first two trials.
+        shifts["L3_moe_total"] = shifts["L3_identity"] + shifts["L3_moe_minus_identity"]
+
     for name, shift in shifts.items():
         added = scores(pre + shift)
         reverted = scores(dec - shift)
         meta["experiments"][name] = {
             i: {
                 "add_to_prefill_delta": (added[i] - sp[i]).item(),
-                "add_to_prefill_rank": detail.rank_score(added, i),
+                "add_to_prefill_rank": rank(added, i),
                 "remove_from_decode_drop": (sd[i] - reverted[i]).item(),
-                "remove_from_decode_rank": detail.rank_score(reverted, i),
+                "remove_from_decode_rank": rank(reverted, i),
             }
             for i in sorted(watched)
         }

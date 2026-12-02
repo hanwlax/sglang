@@ -28,6 +28,16 @@ UPSTREAM_ROWS = frozenset(
         "L4_moe.input.residual",
     }
 )
+L3_RESIDUALS = UPSTREAM_REPLAY and os.environ.get("LONGCAT_CAPTURE_L3_RESIDUALS") == "1"
+if L3_RESIDUALS:
+    UPSTREAM_ROWS = UPSTREAM_ROWS.union(
+        {
+            "L3_layer.input",
+            "L3_moe.input.residual",
+            "L3_attn1.input.residual",
+            "L3_dense1.input.residual",
+        }
+    )
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
