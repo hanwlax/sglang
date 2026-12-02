@@ -48,7 +48,13 @@ def project(model, files, name, inputs, rows):
     return torch.cat(output, dim=1)
 
 
-def project_int8_checkpoint(model, files, name, xs, rows):
+def per_token_int8(xs):
+    step = xs.float().abs().amax(dim=1, keepdim=True) / 127
+    codes = (xs.float() / torch.where(step == 0, 1.0, step)).round().clamp(-127, 127)
+    return codes.double() * step.double()
+
+
+def project_int8_checkpoint(model, files, name, xs, rows, cross=False):
     prefix = f"model.layers.2.mlps.1.{name}_proj"
     wkey, skey = prefix + ".weight", prefix + ".weight_scale"
     with safe_open(
@@ -86,14 +92,7 @@ def project_int8_checkpoint(model, files, name, xs, rows):
             scale = checked(scale.double()).reshape(rows, 1)
             if (scale <= 0).any():
                 raise ValueError(f"{skey}: invalid scale")
-            # CPU reference for symmetric per-token dynamic quantization.
-            step = xs.float().abs().amax(dim=1, keepdim=True) / 127
-            codes = (
-                (xs.float() / torch.where(step == 0, 1.0, step))
-                .round()
-                .clamp(-127, 127)
-            )
-            quantized = codes.double() * step.double()
+            quantized = per_token_int8(xs)
             scheme = "per_token_int8_input_per_channel_int8_weight_cpu_reference"
         elif dtype in (torch.bfloat16, torch.float16) and not any(
             prefix + suffix in keys
@@ -103,7 +102,14 @@ def project_int8_checkpoint(model, files, name, xs, rows):
             scheme = f"floating_weight_{dtype}_unquantized_input_reference"
         else:
             raise ValueError(f"{prefix}: unsupported checkpoint layout ({dtype})")
-        inputs = torch.cat([xs, quantized])
+        pairs = [xs, quantized]
+        if cross:
+            if dtype != torch.int8:
+                raise ValueError(
+                    f"{prefix}: quantizer comparison requires INT8 weights"
+                )
+            pairs.append(torch.stack([activation_reference(x)[0] for x in xs]))
+        inputs = torch.cat(pairs)
         output = []
         for start in range(0, rows, BLOCK):
             weight = weights[start : start + BLOCK].double()
@@ -141,6 +147,35 @@ def metrics(pred, live):
     }
 
 
+def compare_quantizers(pred, label, live):
+    raw = pred[1] - pred[0]
+    linear_rms = rms(raw)
+    if not linear_rms:
+        raise ValueError("zero linear input shift in quantizer comparison")
+    result = {
+        "linear_input_rms": linear_rms,
+        "observed_shift_rms": rms(live[1] - live[0]),
+    }
+    other = "int8" if label == "fp8" else "fp8"
+    for method, endpoints in zip((label, other), pred[2:].split(2), strict=True):
+        shift = endpoints[1] - endpoints[0]
+        rounded = endpoints.bfloat16().double()
+        rounded_shift = rounded[1] - rounded[0]
+        result[method] = {
+            "quantization_excess_over_linear": rms(shift - raw) / linear_rms,
+            "rounded_shift_rms": rms(rounded_shift),
+        }
+        if method == label:
+            result["same_format_control"] = {
+                "exact_endpoint_channels": (live == rounded).sum(1).tolist(),
+                "delta_error_over_live": rms(live[1] - live[0] - rounded_shift)
+                / result["observed_shift_rms"]
+                if result["observed_shift_rms"]
+                else None,
+            }
+    return result
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
@@ -148,6 +183,11 @@ def main():
         type=Path,
         required=True,
         help="wide INT8 or FP8 L0 order replay directory",
+    )
+    cli.add_argument(
+        "--cross-quantizers",
+        action="store_true",
+        help="compare CPU activation quantizers on identical input rows and weights",
     )
     args = cli.parse_args()
     report = slices.read(args.run / "order_replay.json")
@@ -191,23 +231,34 @@ def main():
         if label == "fp8"
         else torch.stack(xs)
     )
+    if args.cross_quantizers and label == "fp8":
+        inputs = torch.cat([inputs, per_token_int8(inputs[:2])])
     results = {}
     for i, name in enumerate(("gate", "up")):
         live = torch.stack([pair[i].flatten() for pair in halves])
         if label == "fp8":
-            result = metrics(project(model, files, name, inputs, live.shape[1]), live)
+            pred = project(model, files, name, inputs, live.shape[1])
         else:
             pred, scheme = project_int8_checkpoint(
-                model, files, name, inputs, live.shape[1]
+                model, files, name, inputs, live.shape[1], cross=args.cross_quantizers
             )
-            result = {**metrics(pred, live), "reference_scheme": scheme}
+        result = metrics(pred[:4], live)
+        if label == "int8":
+            result["reference_scheme"] = scheme
         if not math.isclose(
             result["live_delta_rms"], wide["stages"][name]["delta_rms"], rel_tol=1e-12
         ):
             raise ValueError(f"{name}: live shift differs from the archived report")
+        if args.cross_quantizers:
+            result = compare_quantizers(pred, label, live)
         results[name] = result
-        print("GATE_REFERENCE", name, json.dumps(result, allow_nan=False))
-    dest = args.run / "gate_up_reference.json"
+        heading = "QUANTIZER_CROSS" if args.cross_quantizers else "GATE_REFERENCE"
+        print(heading, name, json.dumps(result, allow_nan=False))
+    dest = args.run / (
+        "gate_up_quantizer_cross.json"
+        if args.cross_quantizers
+        else "gate_up_reference.json"
+    )
     publish(
         dest,
         json.dumps(
