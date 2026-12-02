@@ -71,6 +71,15 @@ def bf16(x):
     return x.bfloat16().float()
 
 
+def tree_splits(mask):
+    # Break left/right symmetry by putting the lowest set bit on the left.
+    sub = (mask - 1) & mask
+    while sub:
+        if sub & (mask & -mask):
+            yield sub, mask ^ sub
+        sub = (sub - 1) & mask
+
+
 def sum_orders(shards):
     """One row per commutative, labelled binary tree. Use the same tree for all channels."""
     count = len(shards)
@@ -78,14 +87,10 @@ def sum_orders(shards):
     for mask in range(1, 1 << count):
         if mask in sums:
             continue
-        # An unordered split is visited once by putting the lowest set bit on the left.
         parts = []
-        sub = (mask - 1) & mask
-        while sub:
-            if sub & (mask & -mask):
-                left, right = sums[sub], sums[mask ^ sub]
-                parts.append(bf16(left[:, None, :] + right).flatten(0, 1))
-            sub = (sub - 1) & mask
+        for left_mask, right_mask in tree_splits(mask):
+            left, right = sums[left_mask], sums[right_mask]
+            parts.append(bf16(left[:, None, :] + right).flatten(0, 1))
         sums[mask] = torch.cat(parts)
     return sums[(1 << count) - 1]
 
