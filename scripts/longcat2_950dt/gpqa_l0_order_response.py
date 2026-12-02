@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 
 import activation_slices as slices
+import torch
 from gpqa_block_updates import RESIDUALS, split_update
-from gpqa_dense1_trace import hidden
+from gpqa_dense1_trace import hidden, split as split_dense1
 from gpqa_long_prefill import digest
 from gpqa_route_detail import checked, pre_row, rms
 from gpqa_router_upstream import projection
@@ -65,7 +66,55 @@ def expert_split(before, after, branches, update):
     }
 
 
-def summarize(report, label, experts=False):
+def dense_response(before, after, paths, layer, pos, sha, index):
+    key = f"L{layer}_dense{index}.output"
+    shifts = []
+    for tp in range(8):
+        rows = []
+        for path in paths:
+            file = slices.matrix_path(path, key, tp)
+            data = torch.load(file, map_location="cpu", weights_only=True)
+            if (
+                data["identity"]["input_hash"] != sha
+                or data["mode"] != "EXTEND"
+                or data["shape"] != [pos + 1, 8192]
+                or data["rows"].count(pos) != 1
+            ):
+                raise ValueError(f"{file}: wrong dense partial or token row")
+            rows.append(hidden(data["tensor"][data["rows"].index(pos)]))
+        shifts.append(rows[1] - rows[0])
+
+    summed = torch.stack(shifts).sum(0)
+    delta = {k: after[k] - before[k] for k in before}
+    if index == 0:
+        parent = delta["attn1.input.residual"] - delta["moe.input.residual"]
+        terms = {"local_sum": summed, "boundary_minus_local_sum": parent - summed}
+    else:
+        observed = split_dense1(delta)
+        parent = (
+            delta["layer.output"]
+            - delta["dense1.input.residual"]
+            - delta["moe.branch_with_identity"]
+        )
+        terms = {
+            "local_sum": summed,
+            "branch_minus_moe_minus_local_sum": observed["branch_minus_moe"] - summed,
+            "residual_move": observed["residual_move"],
+            "output_minus_branch_residual": observed["output_minus_branch_residual"],
+        }
+    return {
+        "channels": 30,
+        "partial_shift_rms_by_tp": [rms(x) for x in shifts],
+        "parent_shift_rms": rms(parent),
+        "closure_rms": rms(sum(terms.values()) - parent),
+        "along_parent_shift": projection(terms, parent),
+        "along_layer_update_shift": projection(
+            terms, delta["layer.output"] - delta["layer.input"]
+        ),
+    }
+
+
+def summarize(report, label, experts=False, dense=False):
     p = Path(report["natural"])
     arm = report["arms"]["decode_order"]
     m = Path(arm["path"])
@@ -113,6 +162,8 @@ def summarize(report, label, experts=False):
         if layer not in (1, 2, 7):
             continue
         stages = ("layer.input", "layer.output", "moe.branch_with_identity", *RESIDUALS)
+        if dense and layer in (1, 2):
+            stages += ("layer.branch", "layer.residual")
         before, after = (
             {
                 k: hidden(pre_row(path, f"L{layer}_{k}", len(ids) - 1, sha))
@@ -138,6 +189,12 @@ def summarize(report, label, experts=False):
                 }
             ),
         )
+        if dense and layer in (1, 2):
+            for index in (0, 1):
+                row = dense_response(
+                    before, after, (p, m), layer, len(ids) - 1, sha, index
+                )
+                print("DENSE_SPLIT", label, layer, index, json.dumps(row))
         if experts and layer in (2, 7):
             update = (after["layer.output"] - after["layer.input"]) - (
                 before["layer.output"] - before["layer.input"]
@@ -165,6 +222,11 @@ def main():
     cli.add_argument(
         "--experts", action="store_true", help="Decompose sampled L2/L7 MoE shifts"
     )
+    cli.add_argument(
+        "--dense",
+        action="store_true",
+        help="Compare TP8 dense output partials with L1/L2 boundaries",
+    )
     args = cli.parse_args()
     reports = {
         k: slices.read(getattr(args, k) / "order_replay.json") for k in ("int8", "fp8")
@@ -172,7 +234,7 @@ def main():
     if any(reports["int8"][k] != reports["fp8"][k] for k in ("prefix_sha256", "tree")):
         raise ValueError("expected identical token history and intervention tree")
     for label, report in reports.items():
-        summarize(report, label, args.experts)
+        summarize(report, label, args.experts, args.dense)
 
 
 if __name__ == "__main__":
