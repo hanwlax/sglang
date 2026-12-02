@@ -94,7 +94,7 @@ def split_update(pre, dec):
     return parts
 
 
-def load(work, ids, label, early_split=False):
+def paired_capture(work, ids, label):
     n = len(ids)
     pre = run_path(work, label, n, ids)
     dec = Path((work / "fixed_decode" / f"{label}-{n}.path").read_text().strip())
@@ -104,6 +104,12 @@ def load(work, ids, label, early_split=False):
     for k in ("model_path", *FIELDS):
         if pre_info.get(k) != info.get(k):
             raise ValueError(f"{label} prefill/decode deployment mismatch: {k}")
+    return pre, dec, ranks, info
+
+
+def load(work, ids, label, early_split=False):
+    n = len(ids)
+    pre, dec, ranks, info = paired_capture(work, ids, label)
     sha = digest(ids)
     rows = []
     for i in EARLY_LAYERS if early_split else range(decode.LAYERS):
