@@ -1,5 +1,7 @@
 """Fixed-row CPU interventions at the L4 pre-normalization residual."""
 
+from itertools import combinations
+
 import gpqa_route_detail as detail
 import torch
 
@@ -40,7 +42,44 @@ def components(get, width, split_l3=False):
     }
 
 
-def analyze(p, d, pv, dv, observed_p, observed_d, watched, *, split_l3=False):
+def coalition_trials(shifts, pre, dec, p, d, norm, score_input, rank, watched):
+    names = tuple(shifts)
+    minimal = []
+    trials = []
+    pre_offset = p["input"].double() - norm(pre)
+    dec_offset = d["input"].double() - norm(dec)
+    for size in range(len(names) + 1):
+        for subset in combinations(names, size):
+            shift = sum((shifts[name] for name in subset), torch.zeros_like(pre))
+            added = norm(pre + shift)
+            removed = norm(dec - shift)
+            row = {"terms": list(subset)}
+            agrees = True
+            for ref, x, y in (
+                ("fp64", added, removed),
+                ("endpoint_adjusted", added + pre_offset, removed + dec_offset),
+            ):
+                a, b = score_input(x), score_input(y)
+                row[ref] = {
+                    i: {"add": rank(a, i), "remove": rank(b, i)}
+                    for i in sorted(watched)
+                }
+                item = row[ref][570]
+                agrees = (
+                    agrees
+                    and item["add"]["margin_vs_12th_other"] > 0
+                    and item["remove"]["margin_vs_12th_other"] < 0
+                )
+            trials.append(row)
+            # Increasing subset size puts every proper subset before its supersets.
+            if agrees and not any(set(s).issubset(subset) for s in minimal):
+                minimal.append(list(subset))
+    return {"minimal_bidirectional_570_both_references": minimal, "trials": trials}
+
+
+def analyze(
+    p, d, pv, dv, observed_p, observed_d, watched, *, split_l3=False, coalitions=False
+):
     if "norm_weight" not in p or "norm_weight" not in d:
         raise ValueError(
             "upstream requires a fresh pair with LONGCAT_CAPTURE_UPSTREAM_REPLAY=1"
@@ -62,11 +101,14 @@ def analyze(p, d, pv, dv, observed_p, observed_d, watched, *, split_l3=False):
     def norm(x):
         return x * torch.rsqrt(x.square().mean() + eps) * gamma
 
-    def scores(x):
-        logits = weight @ norm(x)
+    def score_input(hidden):
+        logits = weight @ hidden
         if bias is not None:
             logits += bias.double()
         return detail.checked(logits.softmax(0) + correction)
+
+    def scores(x):
+        return score_input(norm(x))
 
     def rank(scores, i):
         stats = detail.rank_score(scores, i)
@@ -107,6 +149,19 @@ def analyze(p, d, pv, dv, observed_p, observed_d, watched, *, split_l3=False):
 
         parent = non_moe(dv) - non_moe(pv)
         meta["l3_non_moe_split_error_rms"] = detail.rms(parent - sum(shifts.values()))
+        if coalitions:
+            if any(
+                rank(s, 570)["margin_vs_12th_other"] >= 0 for s in (sp, observed_p)
+            ) or any(
+                rank(s, 570)["margin_vs_12th_other"] <= 0 for s in (sd, observed_d)
+            ):
+                raise ValueError(
+                    "expected expert 570 strictly outside/inside top-12 at prefill/decode"
+                )
+            meta["coalitions"] = coalition_trials(
+                shifts, pre, dec, p, d, norm, score_input, rank, watched
+            )
+            return meta
         shifts["L3_output_minus_moe"] = parent
     else:
         meta["sum_of_shifts_error_rms"] = detail.rms((dec - pre) - sum(shifts.values()))

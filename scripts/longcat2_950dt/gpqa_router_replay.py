@@ -108,7 +108,9 @@ def replay(pre, dec, pre_scores, dec_scores, watched):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("scores", "replay", "upstream", "l3"))
+    parser.add_argument(
+        "mode", choices=("scores", "replay", "upstream", "l3", "combinations")
+    )
     parser.add_argument(
         "--work", type=Path, required=True, help="directory with prefix.json"
     )
@@ -179,21 +181,45 @@ def main():
                     )
         out["replay"] = replay(p, d, ps, ds, watched)
         print("REFERENCE", json.dumps(out["replay"]))
-        if args.mode in ("upstream", "l3"):
+        if args.mode in ("upstream", "l3", "combinations"):
             from gpqa_router_counterfactual import analyze
 
-            split_l3 = args.mode == "l3"
+            split_l3 = args.mode in ("l3", "combinations")
             if split_l3 and "L3_layer.input.wide" not in ranks[0]["matrices"]:
                 raise ValueError(
                     "l3 needs a fresh pair with LONGCAT_CAPTURE_L3_RESIDUALS=1"
                 )
             out["counterfactual"] = analyze(
-                p, d, pv, dv, ps, ds, watched, split_l3=split_l3
+                p,
+                d,
+                pv,
+                dv,
+                ps,
+                ds,
+                watched,
+                split_l3=split_l3,
+                coalitions=args.mode == "combinations",
             )
-            print(
-                "L3_SPLIT" if split_l3 else "WIDE",
-                json.dumps(out["counterfactual"], allow_nan=False),
-            )
+            if args.mode == "combinations":
+                results = out["counterfactual"]["coalitions"]
+                print(
+                    "MINIMAL_570",
+                    json.dumps(results["minimal_bidirectional_570_both_references"]),
+                )
+                for row in results["trials"]:
+                    terms = row["terms"]
+                    if (
+                        terms in results["minimal_bidirectional_570_both_references"]
+                        or terms == ["entering_L3", "across_dense1_and_merge"]
+                        or len(terms) == 4
+                        and "entering_L3" not in terms
+                    ):
+                        print("COMBINATION", json.dumps(row, allow_nan=False))
+            else:
+                print(
+                    "L3_SPLIT" if split_l3 else "WIDE",
+                    json.dumps(out["counterfactual"], allow_nan=False),
+                )
     name = "router_counterfactual" if args.mode == "upstream" else f"router_{args.mode}"
     target = args.run / f"{name}.json"
     publish(target, json.dumps(out, indent=2, allow_nan=False) + "\n")

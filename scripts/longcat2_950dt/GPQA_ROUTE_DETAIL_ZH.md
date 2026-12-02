@@ -93,3 +93,13 @@ python3 -u "$T/gpqa_route_detail.py" capture --work "$D" 2>&1 | tee "$LOG" &&
 8192 通道对照 RUN `route_detail_8f82250636bc` 中，单独加入 `L3_output_minus_moe` 使 570 在参考模型中从第 87 升到第 9，撤回后从第 9 降到第 107。该 RUN 缺少拆解这项所需的四条全宽残差。沿用上一节的配置、前缀和五个开关，在 launcher 中新增 `export LONGCAT_CAPTURE_L3_RESIDUALS=1`，可用 `python3 -c 'from sglang.srt.models import longcat_slices as s; print(s.__file__, s.L3_RESIDUALS); assert s.L3_RESIDUALS'` 核对，再重启一次。
 
 复用上一节的两请求 capture 命令，取本次新 RUN，把最后回放命令的 `upstream` 改为 `l3`。回传 `VERIFIED DECODE`、`ROUTE 4`、`L3_SPLIT` 及 `REPORT`。每条试验固定其余实测分量，分别加入或撤回 L3 入层差、跨 attn0、dense0、attn1 的残差增量，以及最后 dense1 和合并的余项。先核对两端实测/参考排名、距 top‑12 的分差和父项双向换位，再读子项。分差是目标分数减去其余 895 个专家中的第 12 高分，正值表示稳居 top‑12，零值表示临界并列。子项残差向量相加可重建父项，单独干预带来的分数变化不能直接相加归因。
+
+### 用已有 L3 采集做组合回放
+
+```bash
+python3 "$T/gpqa_router_replay.py" combinations --work "$D" --run "$D/route_detail_b6e363df5a61"
+```
+
+CPU 枚举五项的全部 32 个子集，在 prefill 加入组合差向量，在 decode 撤回相同向量，逐次重算 RMSNorm、softmax 和全部 896 个选择分数。`fp64` 与上轮参考一致；`endpoint_adjusted` 在归一化输出上加回同侧“实采输入减去该端点 FP64 参考”的固定向量，用于检查临界排名对端点误差的敏感性。后者只在原端点有实测输入，混合输入的真实设备误差仍未知。
+
+`MINIMAL_570` 列出在两种参考中均使 570 加入后严格入选、撤回后严格落选，且没有满足同一条件的真子集的组合；多组可并存，并列不算严格跨界。终端另给出这些组合、入层差加最后 dense1/合并项、全部四个层内项的 `COMBINATION` 行。查看 570/784 距实际重算截点的带符号分差。完整结果含空集与五项全集，写到本次 RUN 下的 `router_combinations.json`。
