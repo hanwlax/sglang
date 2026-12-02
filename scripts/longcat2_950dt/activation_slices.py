@@ -20,7 +20,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def capture(args, *, dense1_match=None, wide_l2_dense1=False):
+def capture(args, *, dense1_match=None, wide_l2_dense1=False, native_l2_gate=False):
     fixture = read(args.ids)
     ids = fixture["prompt_ids"] if isinstance(fixture, dict) else fixture
     if not isinstance(ids, list) or any(type(i) != int or i < 0 for i in ids):
@@ -37,6 +37,8 @@ def capture(args, *, dense1_match=None, wide_l2_dense1=False):
         "input_ids": ids,
         "sampling_params": {"temperature": 0, "max_new_tokens": 1},
     }
+    if native_l2_gate:
+        (path / "native_l2_gate").touch()
     if wide_l2_dense1:
         (path / "wide_l2_dense1").touch()
     if dense1_match is not None:

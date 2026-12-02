@@ -20,6 +20,10 @@ _CAPTURE_NATIVE = os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") in (
 QUANT_ROW_CAPTURE = ContextVar("npu_block_fp8_quant_row", default=None)
 
 
+_CAPTURE_L0_ORDER = os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") == "l0_order"
+GATE_GEMM_CAPTURE = ContextVar("npu_block_fp8_gate_gemm", default=None)
+
+
 def _quantize_input(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.npu.npu_dynamic_block_quant(
         x, dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=128
@@ -51,6 +55,10 @@ def npu_w8a8_block_fp8_linear(
     # CANN's FP8 G-B mode does not accept bias. Add it after the GEMM.
     if bias is not None:
         output = output + bias.to(output_dtype)
+    if _CAPTURE_L0_ORDER:
+        gate = GATE_GEMM_CAPTURE.get()
+        if gate is not None and gate[0] is weight:
+            gate[1](x, qx, x_scale, weight, weight_scale, bias, output)
     return output.reshape(output_shape)
 
 

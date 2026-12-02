@@ -424,7 +424,38 @@ class Capture:
                     self.stages[real_key] = self.stages[key]
                     self.write(real_key, physical, rows, list(value.shape))
 
+    def save_gate_gemm(self, x, codes, scales, weight, weight_scale, bias, output):
+        path = self.path / f"L2_gate_gemm_TP{self.tp}.pt"
+        if bias is not None or x.shape != (self.count, 8192) or path.exists():
+            raise ValueError("unexpected L2 gate/up GEMM invocation")
+        torch.save(
+            {
+                **self.identity,
+                "tp": self.tp,
+                "position": self.count - 1,
+                "input": x[-1].detach().cpu().clone(),
+                "codes": codes[-1].detach().view(torch.uint8).cpu().clone(),
+                "scales": scales[-1].detach().cpu().clone(),
+                "weight_codes": weight.detach().view(torch.uint8).cpu().contiguous(),
+                "weight_scales": weight_scale.detach().cpu().contiguous(),
+                "output": output[-1].detach().cpu().clone(),
+                "weight_dtype": str(weight.dtype),
+                "code_dtype": str(codes.dtype),
+            },
+            path,
+        )
+
     def hooks(self, model, stack):
+        if (
+            isinstance(self, Capture)
+            and L0_ORDER
+            and (self.path / "native_l2_gate").is_file()
+        ):
+            from sglang.kernels.ops.gemm.npu_block_fp8 import GATE_GEMM_CAPTURE
+
+            gate = model.layers[2].mlps[1].gate_up_proj
+            token = GATE_GEMM_CAPTURE.set((gate.weight, self.save_gate_gemm))
+            stack.callback(GATE_GEMM_CAPTURE.reset, token)
         if DENSE1_RESIDUAL and self.tp == 0 and len(model.layers) > 1:
             norm = model.layers[1].post_attention_layernorm[1]
             params = {
