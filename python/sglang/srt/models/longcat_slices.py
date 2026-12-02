@@ -382,7 +382,7 @@ class Capture:
                     self.path / "dense1_norm.pt",
                 )
         if GRAPH_DECODE and (
-            DENSE1_MATCH_MODE == "o_proj_tp8"
+            DENSE1_MATCH_MODE in ("o_proj_tp8", "o_proj_tp8_operands")
             or (DENSE1_MATCH_MODE == "o_proj_tp2_native" and self.tp == 2)
             or (DENSE1_MATCH_MODE == "o_proj" and self.tp == 6)
         ):
@@ -443,12 +443,38 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
     }
     row = 0 if graph else -1
 
-    if key == "attn1_o_proj" and DENSE1_MATCH_MODE == "o_proj_tp2_native":
+    if key == "attn1_o_proj" and DENSE1_MATCH_MODE in (
+        "o_proj_tp2_native",
+        "o_proj_tp8_operands",
+    ):
         from sglang.kernels.ops.gemm.npu_block_fp8 import QUANT_ROW_CAPTURE
 
-        if not graph and match.get("stage") != key:
-            return
-        token = QUANT_ROW_CAPTURE.set((module.weight, row, record))
+        replacements = None
+        if not graph:
+            if DENSE1_MATCH_MODE == "o_proj_tp8_operands":
+                if match.get("stage") != "o_proj_tp8_operands":
+                    return
+                replacements = match["operands_by_tp"][cap.tp]
+                filename = f"{key}_TP{cap.tp}.pt"
+            elif match.get("stage") != key:
+                return
+
+        def capture_quantized(qx, scales):
+            # These are private results of this invocation of dynamic_block_quant.
+            for name, target in (
+                ("native_code_bytes", qx[row].detach().view(torch.uint8)),
+                ("native_scales", scales[row].detach()),
+            ):
+                record[name] = target.clone()
+                if replacements is not None:
+                    if name in replacements:
+                        value = replacements[name]
+                        if target.shape != value.shape or target.dtype != value.dtype:
+                            raise ValueError(f"{name}: quantized row layout differs")
+                        target.copy_(value)
+                    record["used_" + name] = target.clone()
+
+        token = QUANT_ROW_CAPTURE.set((module.weight, capture_quantized))
         stack.callback(QUANT_ROW_CAPTURE.reset, token)
 
     def capture_input(mod, args):

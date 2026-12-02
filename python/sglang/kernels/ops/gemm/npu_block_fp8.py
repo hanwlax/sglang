@@ -13,8 +13,9 @@ import torch
 
 # Set only while the diagnostic forward is active. Match the actual weight
 # object so other projections sharing this implementation are never sampled.
-_CAPTURE_TP2_NATIVE = (
-    os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") == "o_proj_tp2_native"
+_CAPTURE_NATIVE = os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") in (
+    "o_proj_tp2_native",
+    "o_proj_tp8_operands",
 )
 QUANT_ROW_CAPTURE = ContextVar("npu_block_fp8_quant_row", default=None)
 
@@ -36,11 +37,9 @@ def npu_w8a8_block_fp8_linear(
     output_shape = (*input.shape[:-1], weight.shape[0])
     x = input.reshape(-1, input.shape[-1]).contiguous()
     qx, x_scale = _quantize_input(x)
-    capture = QUANT_ROW_CAPTURE.get() if _CAPTURE_TP2_NATIVE else None
+    capture = QUANT_ROW_CAPTURE.get() if _CAPTURE_NATIVE else None
     if capture is not None and capture[0] is weight:
-        _, row, record = capture
-        record["native_code_bytes"] = qx[row].detach().view(torch.uint8).clone()
-        record["native_scales"] = x_scale[row].detach().clone()
+        capture[1](qx, x_scale)
     output = torch.ops.npu.npu_quant_matmul(
         qx,
         weight.t(),
