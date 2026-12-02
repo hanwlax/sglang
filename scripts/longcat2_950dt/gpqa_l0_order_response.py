@@ -66,25 +66,73 @@ def expert_split(before, after, branches, update):
     }
 
 
+def dense_rows(path, key, pos, sha, width=None):
+    rows = []
+    for tp in range(8):
+        file = slices.matrix_path(path, key, tp)
+        data = torch.load(file, map_location="cpu", weights_only=True)
+        shape = data["shape"]
+        if width is None:
+            width = shape[-1]
+        if (
+            data["identity"]["input_hash"] != sha
+            or data["mode"] != "EXTEND"
+            or shape != [pos + 1, width]
+            or width < 30
+            or data["rows"].count(pos) != 1
+        ):
+            raise ValueError(f"{file}: wrong dense layout or token row")
+        rows.append(hidden(data["tensor"][data["rows"].index(pos)]))
+    return torch.stack(rows), width
+
+
+def dense_stages(paths, layer, pos, sha, index):
+    prefix = f"L{layer}_"
+    mlp = f"mlps.{index}."
+    stages = {}
+    widths = {}
+    for stage, width in (
+        (f"dense{index}.input", 8192),
+        (mlp + "gate_up_proj", None),
+        (mlp + "act_fn", None),
+        (mlp + "down_proj", 8192),
+    ):
+        p, width = dense_rows(paths[0], prefix + stage, pos, sha, width)
+        m, _ = dense_rows(paths[1], prefix + stage, pos, sha, width)
+        widths[stage] = width
+        if stage.endswith(".input"):
+            if any(not torch.equal(x, x[:1].expand_as(x)) for x in (p, m)):
+                raise ValueError(f"{stage}: expected replicated sampled input")
+            p, m = p[:1], m[:1]
+        if stage.endswith(".down_proj"):
+            for path, value in zip(paths, (p, m), strict=True):
+                output, _ = dense_rows(
+                    path, prefix + f"dense{index}.output", pos, sha, 8192
+                )
+                if not torch.equal(value, output):
+                    raise ValueError(
+                        f"{path}: down projection differs from local dense output"
+                    )
+        base = rms(p)
+        shift = rms(m - p)
+        stages[stage] = {
+            "natural_rms": base,
+            "shift_rms": shift,
+            "relative_l2": shift / base if base else None,
+        }
+    if widths[mlp + "gate_up_proj"] != 2 * widths[mlp + "act_fn"]:
+        raise ValueError(
+            f"L{layer} dense{index}: inconsistent gate/up and activation widths"
+        )
+    return stages
+
+
 def dense_response(before, after, paths, layer, pos, sha, index):
     key = f"L{layer}_dense{index}.output"
-    shifts = []
-    for tp in range(8):
-        rows = []
-        for path in paths:
-            file = slices.matrix_path(path, key, tp)
-            data = torch.load(file, map_location="cpu", weights_only=True)
-            if (
-                data["identity"]["input_hash"] != sha
-                or data["mode"] != "EXTEND"
-                or data["shape"] != [pos + 1, 8192]
-                or data["rows"].count(pos) != 1
-            ):
-                raise ValueError(f"{file}: wrong dense partial or token row")
-            rows.append(hidden(data["tensor"][data["rows"].index(pos)]))
-        shifts.append(rows[1] - rows[0])
+    p, m = (dense_rows(path, key, pos, sha, 8192)[0] for path in paths)
+    shifts = m - p
 
-    summed = torch.stack(shifts).sum(0)
+    summed = shifts.sum(0)
     delta = {k: after[k] - before[k] for k in before}
     if index == 0:
         parent = delta["attn1.input.residual"] - delta["moe.input.residual"]
@@ -114,7 +162,7 @@ def dense_response(before, after, paths, layer, pos, sha, index):
     }
 
 
-def summarize(report, label, experts=False, dense=False):
+def summarize(report, label, experts=False, dense=False, stages_requested=False):
     p = Path(report["natural"])
     arm = report["arms"]["decode_order"]
     m = Path(arm["path"])
@@ -195,6 +243,10 @@ def summarize(report, label, experts=False, dense=False):
                     before, after, (p, m), layer, len(ids) - 1, sha, index
                 )
                 print("DENSE_SPLIT", label, layer, index, json.dumps(row))
+        if stages_requested and layer in (1, 2):
+            for index in (0, 1):
+                row = dense_stages((p, m), layer, len(ids) - 1, sha, index)
+                print("DENSE_STAGES", label, layer, index, json.dumps(row))
         if experts and layer in (2, 7):
             update = (after["layer.output"] - after["layer.input"]) - (
                 before["layer.output"] - before["layer.input"]
@@ -227,6 +279,11 @@ def main():
         action="store_true",
         help="Compare TP8 dense output partials with L1/L2 boundaries",
     )
+    cli.add_argument(
+        "--dense-stages",
+        action="store_true",
+        help="Trace the sampled L1/L2 dense input, gate/up, SiLU product and down projection in the two prefills",
+    )
     args = cli.parse_args()
     reports = {
         k: slices.read(getattr(args, k) / "order_replay.json") for k in ("int8", "fp8")
@@ -234,7 +291,7 @@ def main():
     if any(reports["int8"][k] != reports["fp8"][k] for k in ("prefix_sha256", "tree")):
         raise ValueError("expected identical token history and intervention tree")
     for label, report in reports.items():
-        summarize(report, label, args.experts, args.dense)
+        summarize(report, label, args.experts, args.dense, args.dense_stages)
 
 
 if __name__ == "__main__":
