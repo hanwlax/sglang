@@ -54,6 +54,18 @@ def publish(path, text):
         staged.unlink(missing_ok=True)
 
 
+def render_prompt(tokenizer, prompt):
+    return checked(
+        tokenizer.apply_chat_template(
+            prompt,
+            tokenize=True,
+            add_generation_prompt=True,
+            reasoning_effort="max",
+            return_dict=False,
+        )
+    )
+
+
 def prediction_prefix(args):
     from transformers import AutoTokenizer
 
@@ -76,15 +88,7 @@ def prediction_prefix(args):
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer, local_files_only=True, trust_remote_code=True
     )
-    prompt_ids = checked(
-        tokenizer.apply_chat_template(
-            prompt,
-            tokenize=True,
-            add_generation_prompt=True,
-            reasoning_effort="max",
-            return_dict=False,
-        )
-    )
+    prompt_ids = render_prompt(tokenizer, prompt)
     # Use the earliest available assistant field; never silently splice parsed fields.
     field = "reasoning_content" if reply.get("reasoning_content") else "content"
     text = reply.get(field)

@@ -103,3 +103,18 @@ python3 "$T/gpqa_router_replay.py" combinations --work "$D" --run "$D/route_deta
 CPU 枚举五项的全部 32 个子集，在 prefill 加入组合差向量，在 decode 撤回相同向量，逐次重算 RMSNorm、softmax 和全部 896 个选择分数。`fp64` 与上轮参考一致；`endpoint_adjusted` 在归一化输出上加回同侧“实采输入减去该端点 FP64 参考”的固定向量，用于检查临界排名对端点误差的敏感性。后者只在原端点有实测输入，混合输入的真实设备误差仍未知。
 
 `MINIMAL_570` 列出在两种参考中均使 570 加入后严格入选、撤回后严格落选，且没有满足同一条件的真子集的组合；多组可并存，并列不算严格跨界。终端另给出这些组合、入层差加最后 dense1/合并项、全部四个层内项的 `COMBINATION` 行。查看 570/784 距实际重算截点的带符号分差。完整结果含空集与五项全集，写到本次 RUN 下的 `router_combinations.json`。
+
+## 离线定位 generic 的连续重复区间
+
+```bash
+P=/mnt/share/hanwlax/workspace/progress/longcat2_0
+D="$P/activation_slices/gpqa_generic_2048_4096"
+T=/mnt/share/hanwlax/workspace/sglang-ascend-ops-slices/scripts/longcat2_950dt
+PRED="$P/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl"
+python3 "$T/gpqa_loop_positions.py" --work "$D" --manifest "$P/gpqa_replay/serven.json" \
+  --predictions "$PRED" --tokenizer /mnt/share/weight/LongCat-2.0-FP8-cut --out "$D/loop_positions"
+```
+
+按 manifest 的题目行和 prompt hash 取原预测，沿用 4096 对照的聊天模板和独立 assistant 字段编码方式，校验重建的前 4096 个 token。以首次连续 32 个空白分隔的 generic（忽略大小写）作为可重复测量的标记，更早的零星替词可以先于这个位置。用 fast tokenizer 的字符偏移找到第 1、第 32 个词首字母所在的 token，另取起点前 64 token。每个点报告输入末 token 和下一个目标 token 的零基位置。文件中的历史来自文本重编码；前 4096 的哈希核验不能证明后续 token 与原采样逐个一致。
+
+从同一预测文件选第一个满足条件的独立对照：排除 manifest 的题目、目标位均在相同 assistant 字段、覆盖同一绝对位置、正常停止或缺少结束标记但有结尾 ANSWER、无 32 连续同词。对照的答案正确性未评分。若无合格对照，保留失败样本并报告 CONTROL none。脚本不连服务。两份 history 数组（对照存在时）可按 positions.json 的 target_position 截取后续固定前缀。
