@@ -540,6 +540,12 @@ class LongcatFlashDecoderLayer(nn.Module):
             else:
                 hidden_states = attn_out
             if slices.ENABLED:
+                if (
+                    slices.L0_ORDER
+                    and self.layer_id == 0
+                    and isinstance(cap, slices.Capture)
+                ):
+                    hidden_states = cap.replay_attn0(hidden_states)
                 slices.tap("attn0.local_output", hidden_states)
 
         # moe

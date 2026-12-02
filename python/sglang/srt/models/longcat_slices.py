@@ -52,6 +52,18 @@ if DENSE1_RESIDUAL:
             "L1_dense1.input",
         }
     )
+L0_ORDER = GRAPH_DECODE and DENSE1_MATCH_MODE == "l0_order"
+L0_PARTIAL = "L0_attn0.local_output"
+if L0_ORDER:
+    WIDE_ROWS = WIDE_ROWS.union(
+        {
+            L0_PARTIAL,
+            "L0_attn0.input.residual",
+            "L0_moe.input.residual",
+            "L0_moe.input",
+            *(f"L{i}_layer.output" for i in range(8)),
+        }
+    )
 ACTIVE = ContextVar("longcat_activation_slices", default=None)
 RECORDING = ContextVar("longcat_graph_buffers", default=None)
 
@@ -83,7 +95,7 @@ class GraphSlices:
         ):
             return
         key = f"L{self.layer}_{stage}"
-        if self.tp == 0 and key in WIDE_ROWS:
+        if key in WIDE_ROWS and (self.tp == 0 or (L0_ORDER and key == L0_PARTIAL)):
             self.buffers["shapes"][key + ".wide"] = list(value.shape)
             self.buffers["matrices"][key + ".wide"] = value.detach()[0].clone()
         self.buffers["shapes"][key] = list(value.shape)
@@ -169,6 +181,8 @@ def after_graph_replay(func):
                     "shapes": buf["shapes"],
                     "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
                 }
+                if L0_ORDER:
+                    data["worker_pid"] = os.getpid()
                 tmp = target.with_suffix(".tmp")
                 for key in (
                     "dense1_projection",
@@ -214,6 +228,34 @@ class Capture:
             )
         }
 
+    def replay_attn0(self, partials):
+        # Change only the last logical row before the existing TP collective.
+        spec = self.path / "dense1_match.pt"
+        if not spec.is_file():
+            return partials
+        replay = torch.load(spec, map_location="cpu", weights_only=True)
+        if replay.get("stage") != "l0_order":
+            return partials
+        value = replay["outputs_by_tp"][self.tp]
+        if (
+            self.identity["input_hash"] != replay["prefix_sha256"]
+            or self.size != 8
+            or partials.shape != (self.count, 8192)
+            or partials.dtype != torch.bfloat16
+            or value.shape != (8192,)
+            or value.dtype != partials.dtype
+        ):
+            raise ValueError("L0 order replay has a different history or tensor layout")
+        self.write(
+            "L0_attn0.original_local_output.wide",
+            partials[-1:].detach().to(device="cpu", copy=True),
+            [self.count - 1],
+            list(partials.shape),
+        )
+        result = partials.clone()
+        result[-1].copy_(value)
+        return result
+
     def save(self, stage, value):
         if value is None:
             return
@@ -238,7 +280,7 @@ class Capture:
         if (
             key in WIDE_ROWS
             and high == self.count
-            and (n != self.count or self.tp == 0)
+            and (n != self.count or self.tp == 0 or (L0_ORDER and key == L0_PARTIAL))
         ):
             self.write(
                 key + ".wide",
@@ -650,6 +692,8 @@ def trace_forward(func):
             layers=cap.layers,
             stages=cap.stages,
         )
+        if L0_ORDER:
+            manifest["worker_pid"] = os.getpid()
         target = path / f"DONE_TP{cap.tp}.json"
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps(manifest))
