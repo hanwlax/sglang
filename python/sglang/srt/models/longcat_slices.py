@@ -212,6 +212,7 @@ class Capture:
         self.path = path
         self.count = len(ids)
         self.identity = {"input_hash": digest(ids)}
+        self.wide_l2_dense1 = L0_ORDER and (path / "wide_l2_dense1").is_file()
         self.tp = parallel.tp_rank
         self.size = parallel.tp_size
         self.layer = 0
@@ -277,10 +278,25 @@ class Capture:
         self.stages[key] = {"shape": shape, "rows": rows}
         if not rows:
             return
-        if (
-            key in WIDE_ROWS
-            and high == self.count
-            and (n != self.count or self.tp == 0 or (L0_ORDER and key == L0_PARTIAL))
+        replay_dense_row = (
+            self.wide_l2_dense1
+            and self.layer == 2
+            and stage
+            in (
+                "dense1.input",
+                "mlps.1.gate_up_proj",
+                "mlps.1.act_fn",
+                "mlps.1.down_proj",
+            )
+        )
+        if high == self.count and (
+            replay_dense_row
+            or (
+                key in WIDE_ROWS
+                and (
+                    n != self.count or self.tp == 0 or (L0_ORDER and key == L0_PARTIAL)
+                )
+            )
         ):
             self.write(
                 key + ".wide",

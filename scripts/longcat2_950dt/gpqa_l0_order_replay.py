@@ -8,6 +8,7 @@ from pathlib import Path
 import activation_slices as slices
 import gpqa_fixed_decode as decode
 import torch
+from gpqa_l0_dense_wide import dense_report
 from gpqa_l0_order_holdout import predict
 from gpqa_long_prefill import LENGTHS, digest, fixed, publish
 from gpqa_o_proj_downstream import distances, routing
@@ -77,7 +78,9 @@ def replay(args):
             if sent is None
             else {"stage": "l0_order", "prefix_sha256": sha, "outputs_by_tp": sent}
         )
-        path = slices.capture(args, dense1_match=spec)
+        path = slices.capture(
+            args, dense1_match=spec, wide_l2_dense1=args.wide_l2_dense1
+        )
         if slices.read(path / "server.json")["model_path"] != info["model_path"] or any(
             slices.read(path / f"DONE_TP{i}.json").get("worker_pid")
             != rank["worker_pid"]
@@ -182,6 +185,16 @@ def replay(args):
         if name == "decode_order":
             for layer in (2, 3, 4):
                 print("ROUTE", layer, json.dumps(routes[layer]), flush=True)
+    if args.wide_l2_dense1:
+        paths = [
+            natural,
+            *(
+                Path(report["arms"][name]["path"])
+                for name in ("control", "decode_order")
+            ),
+        ]
+        report["l2_dense1_wide"] = dense_report(paths, pos, sha)
+        print("DENSE_WIDE", args.label, json.dumps(report["l2_dense1_wide"]))
     dest = out / "order_replay.json"
     publish(dest, json.dumps(report, indent=2, allow_nan=False) + "\n")
     print("REPORT", dest)
