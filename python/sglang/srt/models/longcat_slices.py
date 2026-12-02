@@ -14,6 +14,7 @@ import torch
 ROOT = Path("/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices")
 ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
 GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
+DENSE1_MATCH = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") == "1"
 ROUTE_DETAIL = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_ROUTE_DETAIL") == "1"
 ROUTER_REPLAY = ROUTE_DETAIL and os.environ.get("LONGCAT_CAPTURE_ROUTER_REPLAY") == "1"
 UPSTREAM_REPLAY = (
@@ -156,6 +157,8 @@ def after_graph_replay(func):
                     "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
                 }
                 tmp = target.with_suffix(".tmp")
+                if "dense1_projection" in buf:
+                    data["dense1_projection"] = router_to_cpu(buf["dense1_projection"])
                 if "mc2" in buf:
                     data["mc2"] = {
                         k: v.cpu() if isinstance(v, torch.Tensor) else v
@@ -345,6 +348,8 @@ class Capture:
                     self.write(real_key, physical, rows, list(value.shape))
 
     def hooks(self, model, stack):
+        if DENSE1_MATCH and self.tp == 0 and len(model.layers) > 1:
+            dense1_match_hooks(self, model.layers[1].mlps[1].down_proj, stack)
         if UPSTREAM_REPLAY and len(model.layers) > 4:
             self.router_norm = model.layers[4].post_attention_layernorm[0]
         # Only modules with a token-major output. Expert-sorted buffers require a
@@ -363,6 +368,58 @@ class Capture:
                     self.save(stage, out[0] if isinstance(out, tuple) else out)
 
                 stack.callback(module.register_forward_hook(record).remove)
+
+
+def dense1_match_hooks(cap, module, stack):
+    graph = isinstance(cap, GraphSlices)
+    if graph and cap.physical_rows != 8:
+        return
+    spec = None if graph else cap.path / "dense1_match.pt"
+    if not graph and (cap.count != 4096 or not spec.is_file()):
+        return
+    match = None if graph else torch.load(spec, map_location="cpu", weights_only=True)
+    record = {
+        "pid": os.getpid(),
+        "method": type(module.quant_method).__name__,
+        "weight_dtype": str(getattr(getattr(module, "weight", None), "dtype", None)),
+    }
+    row = 0 if graph else -1
+
+    def capture_input(mod, args):
+        x = args[0]
+        if x.ndim != 2 or (not graph and x.shape[0] != cap.count):
+            raise ValueError(
+                "expected replicated prefill token rows or a graph input matrix"
+            )
+        record["input_shape"] = list(x.shape)
+        if not graph:
+            record["original"] = x[row].detach().cpu().clone()
+            if match["prefix_sha256"] != cap.identity["input_hash"]:
+                raise ValueError("wrong dense1 match history")
+            # Give both tagged prefills the same allocation and layout.
+            x = x.clone()
+            if match["input"] is not None:
+                value = match["input"]
+                if value.shape != x[row].shape or value.dtype != x.dtype:
+                    raise ValueError("dense1 match input layout or dtype differs")
+                x[row].copy_(value)
+        record["input"] = x[row].detach().clone()
+        return None if graph else (x, *args[1:])
+
+    def capture_output(mod, args, out):
+        y = out[0] if isinstance(out, tuple) else out
+        record["output_shape"] = list(y.shape)
+        record["output"] = y[row].detach().clone()
+        if graph:
+            cap.buffers["dense1_projection"] = record
+        else:
+            torch.save(
+                dict(router_to_cpu(record), **cap.identity),
+                cap.path / "dense1_projection.pt",
+            )
+
+    stack.callback(module.register_forward_pre_hook(capture_input).remove)
+    stack.callback(module.register_forward_hook(capture_output).remove)
 
 
 def router_to_cpu(record):
