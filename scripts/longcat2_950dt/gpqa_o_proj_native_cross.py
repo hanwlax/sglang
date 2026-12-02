@@ -47,6 +47,49 @@ def check_local(observed, pre, dec, repeat, selected, sha):
     return gaps
 
 
+def endpoint_issues(tp, current, archived):
+    issues = {}
+    if current.get("tp") != tp:
+        issues["tp"] = {"expected": tp, "actual": current.get("tp")}
+    for key, shape, dtype in (
+        (CODES, (1024,), torch.uint8),
+        (SCALES, (8,), torch.float32),
+    ):
+        x = current.get(key)
+        if not isinstance(x, torch.Tensor):
+            issues[key] = "missing tensor"
+        elif x.shape != shape or x.dtype != dtype:
+            issues[key] = {
+                "expected_shape": shape,
+                "shape": list(x.shape),
+                "expected_dtype": str(dtype),
+                "dtype": str(x.dtype),
+            }
+    for key in ("input", "output"):
+        x, ref = current.get(key), archived.get(key)
+        if not isinstance(x, torch.Tensor) or not isinstance(ref, torch.Tensor):
+            issues[key] = {
+                "current_tensor": isinstance(x, torch.Tensor),
+                "archived_tensor": isinstance(ref, torch.Tensor),
+            }
+        elif not torch.equal(x, ref):
+            detail = {
+                "shape": list(x.shape),
+                "archived_shape": list(ref.shape),
+                "dtype": str(x.dtype),
+                "archived_dtype": str(ref.dtype),
+            }
+            if x.shape == ref.shape:
+                delta = x.double() - ref.double()
+                detail["different_channels"] = int((x != ref).sum())
+                if torch.isfinite(delta).all():
+                    detail.update(rms=rms(delta), max_abs=delta.abs().max().item())
+                else:
+                    detail["nonfinite_deltas"] = int((~torch.isfinite(delta)).sum())
+            issues[key] = detail
+    return issues
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
@@ -54,6 +97,12 @@ def main():
         type=Path,
         required=True,
         help="original o_proj_tp8 run with natural and all8 prefills",
+    )
+    cli.add_argument(
+        "--inspect-decode",
+        type=Path,
+        metavar="DECODE_DIR",
+        help="compare an existing lcdecode archive on CPU and exit without sending requests",
     )
     cli.add_argument("--url", default="http://127.0.0.1:10086")
     cli.add_argument("--timeout", type=int, default=3600)
@@ -69,23 +118,26 @@ def main():
     )
     old_ranks, info, tokens = decode.verify(Path(old["decode"]), "fp8", ids)
     model = info["model_path"]
-    for path in (natural, all8):
-        if (
-            slices.read(path / "request.json")["input_ids"] != ids
-            or slices.read(path / "server.json")["model_path"] != model
-        ):
-            raise ValueError("different archived prefill history or checkpoint")
-    p = rows(natural)
-    controls = {
-        name: read_routes(path, len(ids) - 1, sha)
-        for name, path in (("prefill", natural), ("both_decode", all8))
-    }
-    out = work / ("o_proj_native_cross_" + uuid.uuid4().hex[:12])
-    out.mkdir()
-    print("RUN", out, flush=True)
-    a.tp, a.label, a.tokens, a.ids = 8, "fp8", len(ids), work / "prefix.json"
-    decode.capture(a, ids, out, lengths=(4096,))
-    dec_path = Path((out / "fp8-4096.path").read_text().strip())
+    if a.inspect_decode is not None:
+        dec_path = a.inspect_decode
+    else:
+        for path in (natural, all8):
+            if (
+                slices.read(path / "request.json")["input_ids"] != ids
+                or slices.read(path / "server.json")["model_path"] != model
+            ):
+                raise ValueError("different archived prefill history or checkpoint")
+        p = rows(natural)
+        controls = {
+            name: read_routes(path, len(ids) - 1, sha)
+            for name, path in (("prefill", natural), ("both_decode", all8))
+        }
+        out = work / ("o_proj_native_cross_" + uuid.uuid4().hex[:12])
+        out.mkdir()
+        print("RUN", out, flush=True)
+        a.tp, a.label, a.tokens, a.ids = 8, "fp8", len(ids), work / "prefix.json"
+        decode.capture(a, ids, out, lengths=(4096,))
+        dec_path = Path((out / "fp8-4096.path").read_text().strip())
     ranks, new_info, new_tokens = decode.verify(dec_path, "fp8", ids)
     if (
         ranks[0]["graph_bs"] != 8
@@ -95,27 +147,36 @@ def main():
     ):
         raise ValueError("decode witness differs")
     dec = []
+    failures = []
     for tp, rank in enumerate(ranks):
         d = rank.get("attn1_o_proj", {})
-        if not {CODES, SCALES} <= d.keys():
-            raise ValueError(
-                "restart with LONGCAT_CAPTURE_DENSE1_MATCH=o_proj_tp8_operands"
-            )
-        if (
-            d["tp"] != tp
-            or d[CODES].shape != (1024,)
-            or d[CODES].dtype != torch.uint8
-            or d[SCALES].shape != (8,)
-            or d[SCALES].dtype != torch.float32
-            or not all(
-                torch.equal(d[k], old_ranks[tp]["attn1_o_proj"][k])
-                for k in ("input", "output")
-            )
-        ):
-            raise ValueError(
-                f"TP{tp}: wrong decode operands or different live endpoint"
+        issues = endpoint_issues(tp, d, old_ranks[tp].get("attn1_o_proj", {}))
+        if issues:
+            failures.append(tp)
+        if issues or a.inspect_decode is not None:
+            print(
+                "ENDPOINT",
+                tp,
+                json.dumps(issues or {"equal": True}, allow_nan=False),
+                flush=True,
             )
         dec.append(d)
+    if a.inspect_decode is not None:
+        print(
+            "DECODE_COMPARE",
+            json.dumps(
+                {
+                    "archive": old["decode"],
+                    "current": str(dec_path),
+                    "mismatched_tp": failures,
+                }
+            ),
+        )
+        return
+    if failures:
+        raise ValueError(
+            f"decode endpoint mismatch on TP ranks {failures}; see ENDPOINT details"
+        )
     live_ids = sorted(ranks[0]["matrices"]["L4_moe.route_ids"].tolist())
     report = {
         "source": str(a.run),
