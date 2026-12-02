@@ -208,6 +208,11 @@ def main():
     cli.add_argument("--tokens", type=int, choices=LENGTHS, default=4096)
     cli.add_argument("--url", default="http://127.0.0.1:10086")
     cli.add_argument("--timeout", type=int, default=3600)
+    cli.add_argument(
+        "--wide-l2-dense1",
+        action="store_true",
+        help="Capture all channels of the L2 dense1 target row during prefill replay.",
+    )
     replay(cli.parse_args())
 
 
