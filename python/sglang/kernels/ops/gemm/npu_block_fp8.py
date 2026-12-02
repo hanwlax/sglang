@@ -6,9 +6,17 @@ The TP deployment path requires nonempty activation batches; individual expert
 groups may be empty.
 """
 
-from typing import Optional
+import os
+from contextvars import ContextVar
 
 import torch
+
+# Set only while the diagnostic forward is active. Match the actual weight
+# object so other projections sharing this implementation are never sampled.
+_CAPTURE_TP2_NATIVE = (
+    os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") == "o_proj_tp2_native"
+)
+QUANT_ROW_CAPTURE = ContextVar("npu_block_fp8_quant_row", default=None)
 
 
 def _quantize_input(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -21,13 +29,18 @@ def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """BF16/FP16 input, 128x128 FP8 weights, and FP32 block scales."""
     output_dtype = input.dtype
     output_shape = (*input.shape[:-1], weight.shape[0])
     x = input.reshape(-1, input.shape[-1]).contiguous()
     qx, x_scale = _quantize_input(x)
+    capture = QUANT_ROW_CAPTURE.get() if _CAPTURE_TP2_NATIVE else None
+    if capture is not None and capture[0] is weight:
+        _, row, record = capture
+        record["native_code_bytes"] = qx[row].detach().view(torch.uint8).clone()
+        record["native_scales"] = x_scale[row].detach().clone()
     output = torch.ops.npu.npu_quant_matmul(
         qx,
         weight.t(),

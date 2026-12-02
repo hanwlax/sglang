@@ -383,6 +383,7 @@ class Capture:
                 )
         if GRAPH_DECODE and (
             DENSE1_MATCH_MODE == "o_proj_tp8"
+            or (DENSE1_MATCH_MODE == "o_proj_tp2_native" and self.tp == 2)
             or (DENSE1_MATCH_MODE == "o_proj" and self.tp == 6)
         ):
             dense1_match_hooks(
@@ -441,6 +442,14 @@ def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
         "weight_dtype": str(getattr(getattr(module, "weight", None), "dtype", None)),
     }
     row = 0 if graph else -1
+
+    if key == "attn1_o_proj" and DENSE1_MATCH_MODE == "o_proj_tp2_native":
+        from sglang.kernels.ops.gemm.npu_block_fp8 import QUANT_ROW_CAPTURE
+
+        if not graph and match.get("stage") != key:
+            return
+        token = QUANT_ROW_CAPTURE.set((module.weight, row, record))
+        stack.callback(QUANT_ROW_CAPTURE.reset, token)
 
     def capture_input(mod, args):
         x = args[0]
