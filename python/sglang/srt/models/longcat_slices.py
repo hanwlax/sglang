@@ -14,7 +14,8 @@ import torch
 ROOT = Path("/mnt/share/hanwlax/workspace/progress/longcat2_0/activation_slices")
 ENABLED = os.environ.get("LONGCAT_CAPTURE_SLICES") == "1"
 GRAPH_DECODE = ENABLED and os.environ.get("LONGCAT_CAPTURE_DECODE_GRAPH") == "1"
-DENSE1_MATCH = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH") == "1"
+DENSE1_MATCH_MODE = os.environ.get("LONGCAT_CAPTURE_DENSE1_MATCH")
+DENSE1_MATCH = GRAPH_DECODE and DENSE1_MATCH_MODE in ("1", "upstream")
 ROUTE_DETAIL = GRAPH_DECODE and os.environ.get("LONGCAT_CAPTURE_ROUTE_DETAIL") == "1"
 ROUTER_REPLAY = ROUTE_DETAIL and os.environ.get("LONGCAT_CAPTURE_ROUTER_REPLAY") == "1"
 UPSTREAM_REPLAY = (
@@ -157,8 +158,9 @@ def after_graph_replay(func):
                     "matrices": {k: v.cpu() for k, v in buf["matrices"].items()},
                 }
                 tmp = target.with_suffix(".tmp")
-                if "dense1_projection" in buf:
-                    data["dense1_projection"] = router_to_cpu(buf["dense1_projection"])
+                for key in ("dense1_projection", "gate_up_proj", "act_fn"):
+                    if key in buf:
+                        data[key] = router_to_cpu(buf[key])
                 if "mc2" in buf:
                     data["mc2"] = {
                         k: v.cpu() if isinstance(v, torch.Tensor) else v
@@ -349,7 +351,12 @@ class Capture:
 
     def hooks(self, model, stack):
         if DENSE1_MATCH and self.tp == 0 and len(model.layers) > 1:
-            dense1_match_hooks(self, model.layers[1].mlps[1].down_proj, stack)
+            mlp = model.layers[1].mlps[1]
+            if DENSE1_MATCH_MODE == "upstream":
+                dense1_match_hooks(self, mlp.gate_up_proj, stack, "gate_up_proj")
+                dense1_match_hooks(self, mlp.act_fn, stack, "act_fn")
+            else:
+                dense1_match_hooks(self, mlp.down_proj, stack)
         if UPSTREAM_REPLAY and len(model.layers) > 4:
             self.router_norm = model.layers[4].post_attention_layernorm[0]
         # Only modules with a token-major output. Expert-sorted buffers require a
@@ -370,7 +377,7 @@ class Capture:
                 stack.callback(module.register_forward_hook(record).remove)
 
 
-def dense1_match_hooks(cap, module, stack):
+def dense1_match_hooks(cap, module, stack, key="dense1_projection"):
     graph = isinstance(cap, GraphSlices)
     if graph and cap.physical_rows != 8:
         return
@@ -378,9 +385,10 @@ def dense1_match_hooks(cap, module, stack):
     if not graph and (cap.count != 4096 or not spec.is_file()):
         return
     match = None if graph else torch.load(spec, map_location="cpu", weights_only=True)
+    replace_input = not graph and match.get("stage", "dense1_projection") == key
     record = {
         "pid": os.getpid(),
-        "method": type(module.quant_method).__name__,
+        "method": type(getattr(module, "quant_method", module)).__name__,
         "weight_dtype": str(getattr(getattr(module, "weight", None), "dtype", None)),
     }
     row = 0 if graph else -1
@@ -398,7 +406,7 @@ def dense1_match_hooks(cap, module, stack):
                 raise ValueError("wrong dense1 match history")
             # Give both tagged prefills the same allocation and layout.
             x = x.clone()
-            if match["input"] is not None:
+            if replace_input and match["input"] is not None:
                 value = match["input"]
                 if value.shape != x[row].shape or value.dtype != x.dtype:
                     raise ValueError("dense1 match input layout or dtype differs")
@@ -411,11 +419,11 @@ def dense1_match_hooks(cap, module, stack):
         record["output_shape"] = list(y.shape)
         record["output"] = y[row].detach().clone()
         if graph:
-            cap.buffers["dense1_projection"] = record
+            cap.buffers[key] = record
         else:
             torch.save(
                 dict(router_to_cpu(record), **cap.identity),
-                cap.path / "dense1_projection.pt",
+                cap.path / f"{key}.pt",
             )
 
     stack.callback(module.register_forward_pre_hook(capture_input).remove)

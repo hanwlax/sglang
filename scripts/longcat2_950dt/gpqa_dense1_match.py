@@ -1,4 +1,4 @@
-"""Match the full L1 dense1 down-projection input row on TP0 at position 4095."""
+"""Match L1 dense1 operator input rows on TP0 at position 4095."""
 
 import argparse
 import json
@@ -73,11 +73,49 @@ def analyze(d, p, m):
     }
 
 
+def upstream_result(decode_rows, prefills):
+    gate, act = "gate_up_proj", "act_fn"
+    natural, gate_match, act_match = (prefills[name] for name in ("natural", gate, act))
+    for records in (decode_rows, natural, gate_match):
+        if not torch.equal(records[gate]["output"], records[act]["input"]):
+            raise ValueError("gate_up output differs from the observed SwiGLU input")
+    if not torch.equal(act_match[gate]["output"], act_match[act]["original"]):
+        raise ValueError("wrong pre-intervention SwiGLU input")
+    result = {}
+    for stage, experiment in ((gate, gate_match), (act, act_match)):
+        result[stage] = analyze(decode_rows[stage], natural[stage], experiment[stage])
+    # All effects below are in the same 1536-dimensional activation output space.
+    outputs = [
+        r[act]["output"].double() for r in (natural, gate_match, act_match, decode_rows)
+    ]
+    total = outputs[-1] - outputs[0]
+    energy = total.dot(total).item()
+    terms = {}
+    for name, left, right in zip(
+        ("gate_input", "gate_path", "activation_path"),
+        outputs[:-1],
+        outputs[1:],
+        strict=True,
+    ):
+        shift = right - left
+        terms[name] = {
+            "rms": rms(shift),
+            "projection": shift.dot(total).item() / energy if energy else None,
+        }
+    result["activation_output"] = {"natural_delta_rms": rms(total), "terms": terms}
+    return result
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--work", type=Path, required=True)
     cli.add_argument("--url", default="http://127.0.0.1:10086")
     cli.add_argument("--timeout", type=int, default=3600)
+    cli.add_argument(
+        "--upstream",
+        action="store_true",
+        help="Match gate_up_proj and SwiGLU in two independent prefills",
+    )
     a = cli.parse_args()
     ids = fixed(a.work)
     if (len(ids), ids[-1]) != (4096, 444):
@@ -90,28 +128,36 @@ def main():
     decode.capture(a, ids, run, lengths=(len(ids),))
     dec = Path((run / "fp8-4096.path").read_text().strip())
     ranks, info, _ = decode.verify(dec, "fp8", ids)
-    if ranks[0]["graph_bs"] != 8 or "dense1_projection" not in ranks[0]:
+    stages = ("gate_up_proj", "act_fn") if a.upstream else ("dense1_projection",)
+    if ranks[0]["graph_bs"] != 8 or any(k not in ranks[0] for k in stages):
+        mode = "upstream" if a.upstream else "1"
         raise ValueError(
-            "expected graph_bs=8 with LONGCAT_CAPTURE_DENSE1_MATCH=1 on startup"
+            f"expected graph_bs=8 with LONGCAT_CAPTURE_DENSE1_MATCH={mode} on startup"
         )
-    d = ranks[0]["dense1_projection"]
+    d = {stage: ranks[0][stage] for stage in stages}
     del ranks
-    rows = []
-    paths = {}
-    for name, input_row in (("natural", None), ("matched", d["input"])):
+    rows, paths = {}, {}
+    for name in ("natural", *stages):
+        input_row = None if name == "natural" else d[name]["input"]
         path = slices.capture(
-            a, dense1_match={"prefix_sha256": sha, "input": input_row}
+            a, dense1_match={"prefix_sha256": sha, "input": input_row, "stage": name}
         )
-        paths[name] = str(path)
+        paths["matched" if not a.upstream and name != "natural" else name] = str(path)
         if slices.read(path / "server.json")["model_path"] != info["model_path"]:
             raise ValueError("different checkpoint")
-        row = torch.load(
-            path / "dense1_projection.pt", map_location="cpu", weights_only=True
-        )
-        if row["input_hash"] != sha:
-            raise ValueError("different captured prefix")
-        rows.append(row)
-    result = analyze(d, *rows)
+        rows[name] = {}
+        for stage in stages:
+            row = torch.load(
+                path / f"{stage}.pt", map_location="cpu", weights_only=True
+            )
+            if row["input_hash"] != sha:
+                raise ValueError("different captured prefix")
+            rows[name][stage] = row
+    if a.upstream:
+        result = upstream_result(d, rows)
+    else:
+        stage = stages[0]
+        result = analyze(d[stage], rows["natural"][stage], rows[stage][stage])
     print("MATCH", json.dumps(result, allow_nan=False))
     result.update(
         prefix_sha256=sha, decode=str(dec), prefill=paths, model=info["model_path"]
