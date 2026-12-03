@@ -214,6 +214,7 @@ def run_streaming_38layer(
     compare_bf16_o_proj: bool = False,
     loop_replay=None,
     int8_reader=None,
+    record_final_hidden=None,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -787,6 +788,8 @@ def run_streaming_38layer(
                 raise ValueError("LM head is smaller than the configured vocabulary")
             logits = F.linear(normed, head[:vocab].to(device=device, dtype=torch.bfloat16))
             loop_replay.record_scores(logits.float().cpu())
+            if record_final_hidden is not None:
+                record_final_hidden(window.detach().cpu().clone())
             return int(any_warn)
         final_h_d = torch_npu.npu_rms_norm(hidden_d[-1:], norm_w_d, eps)[0]
         lm_w = reader.get_raw("lm_head.weight")
