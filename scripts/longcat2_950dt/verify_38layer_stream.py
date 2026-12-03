@@ -212,6 +212,7 @@ def run_streaming_38layer(
     report_out: Optional[Path],
     dissect_attn: bool = False,
     compare_bf16_o_proj: bool = False,
+    loop_replay=None,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -227,6 +228,8 @@ def run_streaming_38layer(
     reader = SafetensorsReader(model_path)
     cfg = reader.config
     num_layers_total = int(cfg.get("num_hidden_layers") or cfg["num_layers"])
+    if loop_replay is not None and (start_layer, end_layer, num_layers_total) != (0, 38, 38):
+        raise ValueError("Loop scoring requires all 38 layers of the full checkpoint")
     end_layer = min(end_layer, num_layers_total)
     eps = float(cfg.get("rms_norm_eps", 1e-5))
     hidden_size = int(cfg["hidden_size"])
@@ -452,7 +455,10 @@ def run_streaming_38layer(
                 perm_x2=(0, 1, 2),
                 perm_y=(1, 0, 2),
             ).reshape(seq_len, num_heads * v_dim)
-            o_out_d = _npu_linear(v_bmm_d, reader, f"{ap}.o_proj", device)
+            if loop_replay is None:
+                o_out_d = _npu_linear(v_bmm_d, reader, f"{ap}.o_proj", device)
+            else:
+                o_out_d = loop_replay.project(v_bmm_d, reader, f"{ap}.o_proj", _npu_linear)
             post_res_d = x_res_d + o_out_d
 
             # CPU FP32 + sim-FP8 check on tail tokens for this attention sublayer
@@ -753,6 +759,17 @@ def run_streaming_38layer(
     # Final norm + lm_head on last token (when reaching final layer)
     if end_layer == num_layers_total:
         norm_w_d = reader.get_raw("model.norm.weight").to(device=device, dtype=torch.bfloat16)
+        if loop_replay is not None:
+            # Row t predicts the token at t+1. Stop before the last target's own row.
+            window = hidden_d[loop_replay.start - 1 : loop_replay.stop - 1]
+            normed = torch_npu.npu_rms_norm(window, norm_w_d, eps)[0]
+            vocab = int(cfg["vocab_size"])
+            head = reader.get_raw("lm_head.weight")
+            if head.shape[0] < vocab:
+                raise ValueError("LM head is smaller than the configured vocabulary")
+            logits = F.linear(normed, head[:vocab].to(device=device, dtype=torch.bfloat16))
+            loop_replay.record_scores(logits.float().cpu())
+            return int(any_warn)
         final_h_d = torch_npu.npu_rms_norm(hidden_d[-1:], norm_w_d, eps)[0]
         lm_w = reader.get_raw("lm_head.weight")
         logits_npu = F.linear(final_h_d, lm_w.to(device=device, dtype=torch.bfloat16)).float().cpu()[0]
