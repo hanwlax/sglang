@@ -80,6 +80,8 @@ def score_rows(logits, ids, start, stop, probe):
 
 
 class LoopReplay:
+    modules = MODULES
+
     def __init__(self, arm, ids, marks):
         self.arm = arm
         self.ids = ids
@@ -89,7 +91,7 @@ class LoopReplay:
         self.scores = []
 
     def project(self, x, reader, prefix, fp8_linear):
-        if prefix != MODULES[len(self.executed)] or x.dtype != torch.bfloat16:
+        if prefix != self.modules[len(self.executed)] or x.dtype != torch.bfloat16:
             raise ValueError(f"Unexpected projection or input dtype at {prefix}")
         if not reader.has(prefix + ".weight_scale_inv"):
             raise ValueError(f"{prefix}: missing FP8 weight scales")
@@ -104,7 +106,7 @@ class LoopReplay:
         return out
 
     def record_scores(self, logits):
-        if self.executed != MODULES:
+        if self.executed != self.modules:
             raise ValueError(f"{self.arm}: incomplete o_proj coverage")
         self.scores = score_rows(logits, self.ids, self.start, self.stop, PROBE)
 

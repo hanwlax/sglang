@@ -217,6 +217,8 @@ def run_streaming_38layer(
     int8_reader=None,
     record_final_hidden=None,
     record_layer_hidden=None,
+    initial_hidden=None,
+    record_merge=None,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -232,8 +234,10 @@ def run_streaming_38layer(
     reader = int8_reader if int8_reader is not None else SafetensorsReader(model_path)
     cfg = reader.config
     num_layers_total = int(cfg.get("num_hidden_layers") or cfg["num_layers"])
-    if loop_replay is not None and (start_layer, end_layer, num_layers_total) != (0, 38, 38):
-        raise ValueError("Loop scoring requires all 38 layers of the full checkpoint")
+    if loop_replay is not None and (
+        (end_layer, num_layers_total) != (38, 38) or (start_layer != 0 and initial_hidden is None)
+    ):
+        raise ValueError("Loop scoring requires a full history through L37 or a restored boundary")
     end_layer = min(end_layer, num_layers_total)
     eps = float(cfg.get("rms_norm_eps", 1e-5))
     hidden_size = int(cfg["hidden_size"])
@@ -273,12 +277,20 @@ def run_streaming_38layer(
 
     # 1. Exact Over-Embedding on CPU (fast mmap lookup for seq_len tokens) -> BF16 on NPU
     t0 = time.time()
-    hidden_cpu = compute_oe_reference(reader, input_ids_cpu, positions_cpu)
-    hidden_d = hidden_cpu.to(device=device, dtype=torch.bfloat16)
-    print(f"  [INIT] OE embedding computed in {time.time() - t0:.1f}s | absmax={float(hidden_d.abs().max()):.3f}")
+    if initial_hidden is None:
+        hidden_cpu = compute_oe_reference(reader, input_ids_cpu, positions_cpu)
+        hidden_d = hidden_cpu.to(device=device, dtype=torch.bfloat16)
+        print(f"  [INIT] OE embedding computed in {time.time() - t0:.1f}s | absmax={float(hidden_d.abs().max()):.3f}")
+    else:
+        if not (0 < start_layer < end_layer) or initial_hidden.shape != (seq_len, hidden_size):
+            raise ValueError("Restored boundary must cover the complete sequence and hidden width")
+        if initial_hidden.device.type != "cpu" or initial_hidden.dtype != torch.bfloat16:
+            raise ValueError("Expected a CPU BF16 residual at the restored boundary")
+        hidden_d = initial_hidden.to(device)
+        print(f"  [RESTORE] L{start_layer - 1:02d} output -> L{start_layer:02d}", flush=True)
 
     if record_layer_hidden is not None:
-        record_layer_hidden(-1, hidden_d)
+        record_layer_hidden(-1 if initial_hidden is None else start_layer - 1, hidden_d)
 
     # Shared YaRN RoPE on NPU + CPU tail cos/sin
     rope_npu = DeepseekScalingRotaryEmbedding(
@@ -747,6 +759,8 @@ def run_streaming_38layer(
         x_post1_d = torch_npu.npu_rms_norm(post_attn1_d, ln1_post_w, eps)[0]
         d1_out_d, rec["dense1"] = _run_dense(1, x_post1_d)
         hidden_d = post_attn1_d + d1_out_d + moe_out_d
+        if record_merge is not None:
+            record_merge(lid, post_attn1_d, d1_out_d, moe_out_d, hidden_d)
         if record_layer_hidden is not None:
             record_layer_hidden(lid, hidden_d)
         torch.npu.synchronize()
