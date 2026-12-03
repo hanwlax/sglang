@@ -215,6 +215,7 @@ def run_streaming_38layer(
     loop_replay=None,
     int8_reader=None,
     record_final_hidden=None,
+    record_layer_hidden=None,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -274,6 +275,9 @@ def run_streaming_38layer(
     hidden_cpu = compute_oe_reference(reader, input_ids_cpu, positions_cpu)
     hidden_d = hidden_cpu.to(device=device, dtype=torch.bfloat16)
     print(f"  [INIT] OE embedding computed in {time.time() - t0:.1f}s | absmax={float(hidden_d.abs().max()):.3f}")
+
+    if record_layer_hidden is not None:
+        record_layer_hidden(-1, hidden_d)
 
     # Shared YaRN RoPE on NPU + CPU tail cos/sin
     rope_npu = DeepseekScalingRotaryEmbedding(
@@ -742,6 +746,8 @@ def run_streaming_38layer(
         x_post1_d = torch_npu.npu_rms_norm(post_attn1_d, ln1_post_w, eps)[0]
         d1_out_d, rec["dense1"] = _run_dense(1, x_post1_d)
         hidden_d = post_attn1_d + d1_out_d + moe_out_d
+        if record_layer_hidden is not None:
+            record_layer_hidden(lid, hidden_d)
         torch.npu.synchronize()
 
         h_absmax = float(hidden_d.abs().max())
