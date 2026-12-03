@@ -213,6 +213,7 @@ def run_streaming_38layer(
     dissect_attn: bool = False,
     compare_bf16_o_proj: bool = False,
     loop_replay=None,
+    int8_reader=None,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -225,7 +226,7 @@ def run_streaming_38layer(
         DeepseekScalingRotaryEmbedding,
     )
 
-    reader = SafetensorsReader(model_path)
+    reader = int8_reader if int8_reader is not None else SafetensorsReader(model_path)
     cfg = reader.config
     num_layers_total = int(cfg.get("num_hidden_layers") or cfg["num_layers"])
     if loop_replay is not None and (start_layer, end_layer, num_layers_total) != (0, 38, 38):
@@ -461,6 +462,9 @@ def run_streaming_38layer(
                 o_out_d = loop_replay.project(v_bmm_d, reader, f"{ap}.o_proj", _npu_linear)
             post_res_d = x_res_d + o_out_d
 
+            if int8_reader is not None:
+                return post_res_d, topk_d, {}
+
             # CPU FP32 + sim-FP8 check on tail tokens for this attention sublayer
             x_in_tail = x_in_d[tail_start:].cpu()
             wq_a, fq_a = reader.get_linear_weight(f"{ap}.q_a_proj")
@@ -644,6 +648,11 @@ def run_streaming_38layer(
             counts = torch.bincount(ce, minlength=c_end - c_start).to(torch.int64)
             active_local = (counts > 0).nonzero(as_tuple=True)[0].tolist()
             gl = counts[active_local].contiguous()
+            if int8_reader is not None:
+                prefixes = [f"{lp}.mlp.experts.{c_start + i}" for i in active_local]
+                g2 = int8_reader.expert_mlp(x_post0_d[ct].contiguous(), prefixes, gl)
+                moe_out_f32.index_add_(0, ct, g2.float() * cw.unsqueeze(-1))
+                continue
             w13_list, s13_list, w2_list, s2_list = [], [], [], []
             for local_i in active_local:
                 eid = c_start + local_i
@@ -671,41 +680,44 @@ def run_streaming_38layer(
             del w13_d, s13_d, w2_d, s2_d, g13, act_d, g2
         moe_out_d = moe_out_f32.to(torch.bfloat16)
 
-        # CPU FP32 + sim-FP8 MoE check on tail tokens
-        ref_moe_f = torch.zeros((tail_x_moe_cpu.shape[0], hidden_size), dtype=torch.float32)
-        ref_moe_s = torch.zeros_like(ref_moe_f)
-        tail_eids = sorted({int(e) for e in tail_ids_cpu.flatten().tolist() if 0 <= int(e) < n_routed})
-        tail_ew = {}
-        for eid in tail_eids:
-            ep = f"{lp}.mlp.experts.{eid}"
-            tail_ew[eid] = (
-                reader.get_linear_weight(f"{ep}.gate_proj", cache=False),
-                reader.get_linear_weight(f"{ep}.up_proj", cache=False),
-                reader.get_linear_weight(f"{ep}.down_proj", cache=False),
-            )
-        for r_i in range(tail_x_moe_cpu.shape[0]):
-            xr = tail_x_moe_cpu[r_i : r_i + 1]
-            for k_i in range(top_k):
-                eid = int(tail_ids_cpu[r_i, k_i].item())
-                wt = float(tail_w_cpu[r_i, k_i].item())
-                if eid >= n_routed:
-                    ref_moe_f[r_i] += wt * xr[0].float()
-                    ref_moe_s[r_i] += wt * xr[0].float()
-                elif eid >= 0:
-                    (wg, fg), (wu, fu), (wd, fd) = tail_ew[eid]
-                    gf, gs = linear_fp32_and_sim(xr, wg, fg)
-                    uf, us = linear_fp32_and_sim(xr, wu, fu)
-                    df, _ = linear_fp32_and_sim(F.silu(gf) * uf, wd, False)
-                    _, ds = linear_fp32_and_sim(F.silu(gs) * us, wd, fd)
-                    ref_moe_f[r_i] += wt * df[0]
-                    ref_moe_s[r_i] += wt * ds[0]
-        st_mf = compare_stats(moe_out_d[tail_start:], ref_moe_f)
-        st_ms = compare_stats(moe_out_d[tail_start:], ref_moe_s)
-        rec["moe"] = {"fp32_rel": st_mf["rel_l2"], "sim_fp8_rel": st_ms["rel_l2"], "absmax": st_mf["absmax"]}
+        if int8_reader is None:
+            # CPU FP32 + sim-FP8 MoE check on tail tokens
+            ref_moe_f = torch.zeros((tail_x_moe_cpu.shape[0], hidden_size), dtype=torch.float32)
+            ref_moe_s = torch.zeros_like(ref_moe_f)
+            tail_eids = sorted({int(e) for e in tail_ids_cpu.flatten().tolist() if 0 <= int(e) < n_routed})
+            tail_ew = {}
+            for eid in tail_eids:
+                ep = f"{lp}.mlp.experts.{eid}"
+                tail_ew[eid] = (
+                    reader.get_linear_weight(f"{ep}.gate_proj", cache=False),
+                    reader.get_linear_weight(f"{ep}.up_proj", cache=False),
+                    reader.get_linear_weight(f"{ep}.down_proj", cache=False),
+                )
+            for r_i in range(tail_x_moe_cpu.shape[0]):
+                xr = tail_x_moe_cpu[r_i : r_i + 1]
+                for k_i in range(top_k):
+                    eid = int(tail_ids_cpu[r_i, k_i].item())
+                    wt = float(tail_w_cpu[r_i, k_i].item())
+                    if eid >= n_routed:
+                        ref_moe_f[r_i] += wt * xr[0].float()
+                        ref_moe_s[r_i] += wt * xr[0].float()
+                    elif eid >= 0:
+                        (wg, fg), (wu, fu), (wd, fd) = tail_ew[eid]
+                        gf, gs = linear_fp32_and_sim(xr, wg, fg)
+                        uf, us = linear_fp32_and_sim(xr, wu, fu)
+                        df, _ = linear_fp32_and_sim(F.silu(gf) * uf, wd, False)
+                        _, ds = linear_fp32_and_sim(F.silu(gs) * us, wd, fd)
+                        ref_moe_f[r_i] += wt * df[0]
+                        ref_moe_s[r_i] += wt * ds[0]
+            st_mf = compare_stats(moe_out_d[tail_start:], ref_moe_f)
+            st_ms = compare_stats(moe_out_d[tail_start:], ref_moe_s)
+            rec["moe"] = {"fp32_rel": st_mf["rel_l2"], "sim_fp8_rel": st_ms["rel_l2"], "absmax": st_mf["absmax"]}
 
         # 3) dense0 -> attn1 -> dense1 + moe_out
         def _run_dense(d_idx: int, x_in_d: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
             mp = f"{lp}.mlps.{d_idx}"
+            if int8_reader is not None:
+                return int8_reader.dense_mlp(x_in_d, mp), {}
             g_d = _npu_linear(x_in_d, reader, f"{mp}.gate_proj", device)
             u_d = _npu_linear(x_in_d, reader, f"{mp}.up_proj", device)
             act_d = (F.silu(g_d.float()) * u_d.float()).to(torch.bfloat16)
@@ -737,6 +749,12 @@ def run_streaming_38layer(
         rec["layer_out_rms"] = h_rms
         rec["elapsed_s"] = round(time.time() - lt0, 2)
         layer_reports.append(rec)
+
+        if int8_reader is not None:
+            if not math.isfinite(h_rms):
+                raise ValueError(f"L{lid}: non-finite INT8 output")
+            print(f"  [INT8] L{lid:02d} out_rms={h_rms:.4f} elapsed_s={rec['elapsed_s']}", flush=True)
+            continue
 
         worst_sim = max(
             rec["attn0"]["sim_fp8_rel"],
