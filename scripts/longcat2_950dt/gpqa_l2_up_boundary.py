@@ -54,17 +54,25 @@ def boundary(total, live):
     }
 
 
-def channel(row, channel_id, old_ref):
+def block_dots(row, channel_id):
     q = row["codes"].view(torch.float8_e4m3fn).double().reshape(-1, BLOCK)
     w = row["weight_codes"][channel_id].view(torch.float8_e4m3fn).double().reshape_as(q)
-    sx, sw = row["scales"], row["weight_scales"][channel_id // BLOCK]
     # Each finite E4M3FN code is an integer times 2^-9. Each 128-term
     # integer dot fits in int64 even with all codes at maximum magnitude.
-    dots = ((q * 512).long() * (w * 512).long()).sum(dim=1)
-    exact = sum(
+    return ((q * 512).long() * (w * 512).long()).sum(dim=1)
+
+
+def exact_terms(dots, sx, sw):
+    return [
         Fraction(n, 512**2) * Fraction(a) * Fraction(b)
         for n, a, b in zip(dots.tolist(), sx.tolist(), sw.tolist(), strict=True)
-    )
+    ]
+
+
+def channel(row, channel_id, old_ref):
+    dots = block_dots(row, channel_id)
+    sx, sw = row["scales"], row["weight_scales"][channel_id // BLOCK]
+    exact = sum(exact_terms(dots, sx, sw))
     live = row["output"][channel_id]
     result = boundary(exact, live)
     # Two illustrative FP32 block accumulation orders using identical operands.
