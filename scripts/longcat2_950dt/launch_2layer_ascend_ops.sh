@@ -6,7 +6,7 @@ set -eo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SGLANG_SOURCE_ROOT=${SGLANG_SOURCE_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}
-MODEL_PATH=${MODEL_PATH:-/mnt/share/weight/LongCat-2.0-FP8-cut}
+MODEL_PATH=${MODEL_PATH:-/mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut}
 CANN_ENV=${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}
 ATB_ENV=${ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}
 

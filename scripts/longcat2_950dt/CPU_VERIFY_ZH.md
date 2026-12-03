@@ -23,6 +23,17 @@ python3 scripts/longcat2_950dt/verify_38layer_stream.py --cpu-selftest
 
 ---
 
+### 权重迁移与裁层软链接
+
+当前完整模型与裁层模型都位于 `/mnt/share/hanwlax/weights`。第 71 题回放会把归档中的旧权重根目录映射到新根目录，报告和 token 历史仍从原实验目录读取。
+
+```bash
+python3 scripts/longcat2_950dt/repair_cut_symlinks.py
+python3 scripts/longcat2_950dt/repair_cut_symlinks.py --apply
+```
+
+默认检查根目录下名称带 cut 标记的模型。也可在命令末尾列出具体目录名。脚本按旧目标在权重目录中的相对位置寻找新目标，找到后以相对软链接替换。缺失或无法映射的目标显示为 `UNRESOLVED` 并返回非零状态。
+
 ## 1. 路线 1：单机 8 卡裁 8 层真 SGLang（`ascend_ops`）vs CPU FP32
 
 ### 1.1 终端 A：启动 8 层 Eager 采集服务（对齐你的 `LongCat-2.0-FP8-cut` + `ascend_ops` 配置）
@@ -33,7 +44,7 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 mkdir -p "$OUT_ROOT"
 rm -rf "$OUT_ROOT/capture_8layer"
 
-MODEL_PATH=/mnt/share/weight/LongCat-2.0-FP8-cut \
+MODEL_PATH=/mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut \
 GRAPH_MODE=eager \
 ENABLE_NEXTN=0 \
 OUT_ROOT="$OUT_ROOT" \
@@ -53,7 +64,7 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 PRED=/mnt/share/hanwlax/workspace/progress/longcat2_0/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
+  --model-path /mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut \
   --pred-jsonl "$PRED" \
   --case-word generic \
   --max-prompt-tokens 8192 \
@@ -61,7 +72,7 @@ python3 scripts/longcat2_950dt/send_long_prompt.py \
   --out "$OUT_ROOT/longcat2_8layer_eager.json"
 
 python3 scripts/longcat2_950dt/verify_cpu_ref.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
+  --model-path /mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut \
   --capture-dir "$OUT_ROOT/capture_8layer" \
   2>&1 | tee "$OUT_ROOT/verify_8layer_cpu_ref.log"
 ```
@@ -71,7 +82,7 @@ python3 scripts/longcat2_950dt/verify_cpu_ref.py \
 停掉 Eager 服务，改用 `GRAPH_MODE=graph` 重启，再用完全相同的命令发同一请求并对比：
 
 ```bash
-MODEL_PATH=/mnt/share/weight/LongCat-2.0-FP8-cut GRAPH_MODE=graph ENABLE_NEXTN=0 \
+MODEL_PATH=/mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut GRAPH_MODE=graph ENABLE_NEXTN=0 \
 bash scripts/longcat2_950dt/launch_2layer_ascend_ops.sh
 
 # 另一终端：
@@ -79,7 +90,7 @@ OUT_ROOT=/mnt/share/hanwlax/workspace/progress/longcat2_0/cpu_verify
 PRED=/mnt/share/hanwlax/workspace/progress/longcat2_0/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
+  --model-path /mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut \
   --pred-jsonl "$PRED" \
   --case-word generic \
   --max-prompt-tokens 8192 \
@@ -87,7 +98,7 @@ python3 scripts/longcat2_950dt/send_long_prompt.py \
   --out "$OUT_ROOT/longcat2_8layer_graph.json"
 
 python3 scripts/longcat2_950dt/send_long_prompt.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8-cut \
+  --model-path /mnt/share/hanwlax/weights/LongCat-2.0-FP8-cut \
   --compare "$OUT_ROOT/longcat2_8layer_eager.json" "$OUT_ROOT/longcat2_8layer_graph.json"
 ```
 
@@ -106,7 +117,7 @@ mkdir -p "$OUT_ROOT"
 PRED=/mnt/share/hanwlax/workspace/progress/longcat2_0/gpqa/result_2026-11-29_16-42-33/predictions/LongCat2.0-FP8/gpqa_diamond_gpqa_diamond.jsonl
 
 python3 scripts/longcat2_950dt/verify_38layer_stream.py \
-  --model-path /mnt/share/weight/LongCat-2.0-FP8 \
+  --model-path /mnt/share/hanwlax/weights/LongCat-2.0-FP8 \
   --device 0 \
   --pred-jsonl "$PRED" \
   --case-word generic \

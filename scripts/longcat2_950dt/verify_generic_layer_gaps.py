@@ -9,6 +9,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+from checkpoint_paths import checkpoint_path
 from verify_38layer_stream import run_streaming_38layer
 from verify_generic_int8_38l import Int8Reader, Int8Window, read_baseline
 from verify_generic_o_proj_38l import PROBE, LoopReplay, load_history, save
@@ -140,7 +142,8 @@ def main():
     _, fp8 = read_baseline(baseline_path, ids, marks)
     focus, _ = analyze(report, baseline, fp8, ids)
     paths = {
-        a: Path(r["model_path"]) for a, r in zip(ARMS, (baseline, report), strict=True)
+        a: checkpoint_path(r["model_path"])
+        for a, r in zip(ARMS, (baseline, report), strict=True)
     }
     fr, norm, heads = effective_reader(paths["fp8"])
     ir, inorm, iheads = effective_reader(paths["int8"])
@@ -165,7 +168,12 @@ def main():
     }
     print("RUN", run, flush=True)
     if args.resume_dir:
-        if json.loads((run / "meta.json").read_text()) != meta:
+        previous = json.loads((run / "meta.json").read_text())
+        previous["models"] = {
+            arm: str(checkpoint_path(path).resolve())
+            for arm, path in previous["models"].items()
+        }
+        if previous != meta:
             raise ValueError("Resume directory belongs to a different experiment")
     else:
         save(run, "meta.json", meta)

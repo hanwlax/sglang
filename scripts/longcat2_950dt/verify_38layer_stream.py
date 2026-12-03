@@ -33,6 +33,7 @@ import torch.nn.functional as F
 
 # Reuse exact math helpers from verify_cpu_ref.py in the same directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from checkpoint_paths import checkpoint_path  # noqa: E402
 from verify_cpu_ref import (  # noqa: E402
     SafetensorsReader,
     apply_rope_interleaved_to_half,
@@ -847,7 +848,7 @@ def run_cpu_selftest() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-path", type=Path, help="Path to LongCat-2.0-FP8 checkpoint")
+    parser.add_argument("--model-path", type=checkpoint_path, help="Path to LongCat-2.0-FP8 checkpoint")
     parser.add_argument("--device", type=int, default=0, help="Logical NPU index")
     parser.add_argument("--pred-jsonl", type=Path, default=None, help="GPQA predictions jsonl")
     parser.add_argument("--case-word", type=str, default="generic", help="Repeating word to locate in pred-jsonl")

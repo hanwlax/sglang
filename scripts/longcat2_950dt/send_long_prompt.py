@@ -15,13 +15,14 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from checkpoint_paths import checkpoint_path  # noqa: E402
 from verify_38layer_stream import extract_prompt_tokens  # noqa: E402
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:10086/generate")
-    parser.add_argument("--model-path", type=Path, default=None)
+    parser.add_argument("--model-path", type=checkpoint_path, default=None)
     parser.add_argument("--pred-jsonl", type=Path, default=None)
     parser.add_argument("--case-word", default="generic")
     parser.add_argument("--case-index", type=int, default=None)

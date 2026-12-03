@@ -838,8 +838,10 @@ def run_cpu_selftest() -> int:
 
 
 def main() -> int:
+    from checkpoint_paths import checkpoint_path
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-path", type=Path, help="Path to LongCat-2.0-FP8 checkpoint")
+    parser.add_argument("--model-path", type=checkpoint_path, help="Path to LongCat-2.0-FP8 checkpoint")
     parser.add_argument(
         "--capture-dir",
         type=Path,

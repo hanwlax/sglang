@@ -10,6 +10,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from checkpoint_paths import checkpoint_path
+
 PROBE = 20722
 HISTORY_SHA = "fa651ba5f71164c9ea7391ee2c05da9cd729f30addb95a7a144355a5306a43fa"
 MODULES = [f"model.layers.{i}.self_attn.{j}.o_proj" for i in range(38) for j in (0, 1)]
@@ -137,7 +139,7 @@ def save(directory, name, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--positions", type=Path, required=True)
-    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--model-path", type=checkpoint_path, required=True)
     parser.add_argument(
         "--out-dir", type=Path, required=True, help="Parent of a fresh run directory"
     )
@@ -163,6 +165,7 @@ def main():
     print("RUN", run, "INPUT", json.dumps(meta), flush=True)
     os.environ.setdefault("SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8", "0")
     import torch_npu  # noqa: F401
+
     from verify_38layer_stream import run_streaming_38layer
 
     device = torch.device(f"npu:{args.device}")

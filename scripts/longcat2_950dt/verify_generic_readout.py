@@ -9,6 +9,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+from checkpoint_paths import checkpoint_path
 from verify_38layer_stream import run_streaming_38layer
 from verify_cpu_ref import SafetensorsReader
 from verify_generic_int8_38l import read_baseline
@@ -141,7 +143,7 @@ def main():
         "focus": focus,
         "repeat_window": summary,
     }
-    models = [Path(report["model_path"]) for report in (base, r)]
+    models = [checkpoint_path(report["model_path"]) for report in (base, r)]
     (fr, fn, fh), (ir, inn, ih) = map(effective_reader, models)
     if any(fr.config[k] != ir.config[k] for k in ("hidden_size", "vocab_size")):
         raise ValueError("Hidden or vocabulary dimensions differ")

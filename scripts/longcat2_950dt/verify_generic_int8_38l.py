@@ -9,6 +9,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+from checkpoint_paths import checkpoint_path
 from verify_38layer_stream import run_streaming_38layer
 from verify_cpu_ref import SafetensorsReader
 from verify_generic_o_proj_38l import (
@@ -227,7 +229,8 @@ def read_baseline(path, ids, marks):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    for arg in ("model-path", "positions", "fp8-report", "out-dir"):
+    cli.add_argument("--model-path", type=checkpoint_path, required=True)
+    for arg in ("positions", "fp8-report", "out-dir"):
         cli.add_argument("--" + arg, type=Path, required=True)
     cli.add_argument("--device", type=int, default=0)
     cli.add_argument("--expert-chunk", type=int, help="Default: same as archived FP8")
@@ -246,7 +249,7 @@ def main():
             path, trust_remote_code=True, local_files_only=True
         ).get_vocab()
 
-    fp8_model = Path(baseline["model_path"])
+    fp8_model = checkpoint_path(baseline["model_path"])
     fp8_vocab_size = json.loads((fp8_model / "config.json").read_text())["vocab_size"]
     int8_vocab = vocab(args.model_path)
     if (
