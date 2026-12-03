@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
@@ -9,7 +10,7 @@ from uuid import uuid4
 import activation_slices as slices
 import torch
 from gpqa_l2_gate_native import endpoints
-from gpqa_l2_up_boundary import block_dots, boundary, exact_terms
+from gpqa_l2_up_boundary import block_dots, boundary, exact_terms, next_bf16
 from gpqa_long_prefill import publish
 from gpqa_o_proj_reference import BLOCK
 
@@ -72,11 +73,13 @@ def make_replay(row, device, matmul):
     w = row["weight_codes"].to(device).view(FP8).t()
     sw = row["weight_scales"].to(device).t()
 
-    def evaluate(start, stop):
+    def evaluate(start, stop, *, drop=None):
         batch[-1].zero_()
         if start < stop:
             cols = slice(start * BLOCK, stop * BLOCK)
             batch[-1, cols].copy_(raw[cols])
+        if drop is not None:
+            batch[-1, drop * BLOCK : (drop + 1) * BLOCK].zero_()
         y = matmul(
             x,
             w,
@@ -92,7 +95,63 @@ def make_replay(row, device, matmul):
     return evaluate
 
 
-def scan(evaluate, terms, archived):
+def midpoint_distance(exact, rounded):
+    center = Fraction(rounded)
+    t = torch.tensor(rounded, dtype=torch.bfloat16)
+    edges = []
+    for toward in (-math.inf, math.inf):
+        adjacent = next_bf16(t, toward).item()
+        if math.isfinite(adjacent):
+            step = abs(Fraction(adjacent) - center)
+            midpoint = (center + Fraction(adjacent)) / 2
+            edges.append((abs(exact - midpoint), step, midpoint))
+    distance, step, midpoint = min(edges)
+    return {
+        "nearest_midpoint": float(midpoint),
+        "distance_to_midpoint_abs": float(distance),
+        "distance_to_midpoint_ulp": float(distance / step),
+    }
+
+
+def omit_blocks(evaluate, terms, archived, prior):
+    full_sum = sum(terms)
+    rows = []
+    mismatches = []
+    for block, term in enumerate(terms):
+        total = full_sum - term
+        result = boundary(total, evaluate(0, BLOCKS, drop=block)[PACKED])
+        result.update(midpoint_distance(total, result["exact_rne_bf16"]))
+        result["omitted_block"] = block
+        rows.append(result)
+        if result["bf16_steps_to_live"]:
+            mismatches.append(block)
+            print("OMIT_MISMATCH", json.dumps(result), flush=True)
+    prefix = prior["prefix"][BLOCKS - 2]
+    prefix_ok = all(
+        prefix[k] == rows[-1][k] for k in ("exact_sum_fraction", "live_bf16")
+    )
+    repeat = evaluate(0, BLOCKS)
+    repeat_ok = torch.equal(repeat.view(torch.int16), archived.view(torch.int16))
+    closest = min(rows, key=lambda r: r["distance_to_midpoint_ulp"])
+    summary = {
+        "closest_omission_by_ulp": {
+            k: closest[k]
+            for k in ("omitted_block", "distance_to_midpoint_ulp", "bf16_steps_to_live")
+        },
+        "tested": len(rows),
+        "mismatch_when_omitted": mismatches,
+        "drop63_matches_prior_prefix63": prefix_ok,
+        "full_repeat_matches_archive": repeat_ok,
+    }
+    print("OMIT_SUMMARY", json.dumps(summary), flush=True)
+    return {
+        "omissions": rows,
+        "summary": summary,
+        "status": "ok" if repeat_ok and prefix_ok else "repeat_control_failed",
+    }
+
+
+def scan(evaluate, terms, archived, prior=None):
     full = evaluate(0, BLOCKS)
     changed = full.view(torch.int16) != archived.view(torch.int16)
     report = {
@@ -112,6 +171,14 @@ def scan(evaluate, terms, archived):
             "status": "zero_control_failed",
             "zero_nonzero_channels": int((zero != 0).sum()),
         }
+
+    if prior is not None:
+        if (
+            report["full"]["row_bytewise_mismatched_channels"]
+            or report["full"] != prior["full"]
+        ):
+            return {**report, "status": "prior_full_mismatch"}
+        return {**report, **omit_blocks(evaluate, terms, archived, prior)}
 
     singles, prefixes = [], []
     for b in range(BLOCKS):
@@ -141,13 +208,35 @@ def scan(evaluate, terms, archived):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, type=Path)
+    parser.add_argument(
+        "--leave-one-out",
+        metavar="BLOCK_REPORT",
+        type=Path,
+        help="omit each of 64 blocks and check against the prior full/prefix report",
+    )
     args = parser.parse_args()
     row, terms, file, sha = load_target(args.run)
+    prior = None
+    if args.leave_one_out:
+        prior = slices.read(args.leave_one_out)
+        if not (
+            prior["status"] == "ok"
+            and prior["prefix_sha256"] == sha
+            and prior["capture"] == file
+            and prior["arm"] == "decode_order"
+            and prior["tp"] == 0
+            and prior["local_up"] == UP
+            and [p["blocks"] for p in prior.get("prefix", [])]
+            == list(range(1, BLOCKS + 1))
+        ):
+            raise ValueError(
+                "expected a successful full/prefix report for this archived TP0 row"
+            )
     import torch_npu
 
     with torch.inference_mode():
         evaluate = make_replay(row, "npu:0", torch.ops.npu.npu_quant_matmul)
-        report = scan(evaluate, terms, row["output"])
+        report = scan(evaluate, terms, row["output"], prior)
     report.update(
         arm="decode_order",
         tp=0,
@@ -161,7 +250,11 @@ def main():
         torch=str(torch.__version__),
         torch_npu=str(torch_npu.__version__),
     )
-    out = args.run / f"up641_block_replay_{uuid4().hex[:12]}.json"
+    kind = "block_replay"
+    if args.leave_one_out:
+        report["prior_block_report"] = str(args.leave_one_out)
+        kind = "leave_one_out"
+    out = args.run / f"up641_{kind}_{uuid4().hex[:12]}.json"
     publish(out, json.dumps(report, indent=2, allow_nan=False) + "\n")
     print("REPORT", out, flush=True)
     if report["status"] != "ok":
