@@ -6,7 +6,7 @@ import os
 import re
 from contextlib import ExitStack
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 
 import torch
@@ -424,10 +424,16 @@ class Capture:
                     self.stages[real_key] = self.stages[key]
                     self.write(real_key, physical, rows, list(value.shape))
 
-    def save_gate_gemm(self, x, codes, scales, weight, weight_scale, bias, output):
-        path = self.path / f"L2_gate_gemm_TP{self.tp}.pt"
-        if bias is not None or x.shape != (self.count, 8192) or path.exists():
-            raise ValueError("unexpected L2 gate/up GEMM invocation")
+    def save_dense_gemm(
+        self, stage, x, codes, scales, weight, weight_scale, bias, output
+    ):
+        path = self.path / f"L2_{stage}_gemm_TP{self.tp}.pt"
+        if (
+            bias is not None
+            or x.shape != (self.count, weight.shape[1])
+            or path.exists()
+        ):
+            raise ValueError(f"unexpected L2 {stage} GEMM invocation")
         torch.save(
             {
                 **self.identity,
@@ -446,16 +452,17 @@ class Capture:
         )
 
     def hooks(self, model, stack):
-        if (
-            isinstance(self, Capture)
-            and L0_ORDER
-            and (self.path / "native_l2_gate").is_file()
-        ):
-            from sglang.kernels.ops.gemm.npu_block_fp8 import GATE_GEMM_CAPTURE
+        if isinstance(self, Capture) and L0_ORDER:
+            for stage, module_name in (("gate", "gate_up_proj"), ("down", "down_proj")):
+                if (self.path / f"native_l2_{stage}").is_file():
+                    from sglang.kernels.ops.gemm.npu_block_fp8 import GATE_GEMM_CAPTURE
 
-            gate = model.layers[2].mlps[1].gate_up_proj
-            token = GATE_GEMM_CAPTURE.set((gate.weight, self.save_gate_gemm))
-            stack.callback(GATE_GEMM_CAPTURE.reset, token)
+                    module = getattr(model.layers[2].mlps[1], module_name)
+                    token = GATE_GEMM_CAPTURE.set(
+                        (module.weight, partial(self.save_dense_gemm, stage))
+                    )
+                    stack.callback(GATE_GEMM_CAPTURE.reset, token)
+                    break
         if DENSE1_RESIDUAL and self.tp == 0 and len(model.layers) > 1:
             norm = model.layers[1].post_attention_layernorm[1]
             params = {

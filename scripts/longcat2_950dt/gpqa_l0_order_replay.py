@@ -82,7 +82,8 @@ def replay(args):
             args,
             dense1_match=spec,
             wide_l2_dense1=args.wide_l2_dense1,
-            native_l2_gate=native,
+            native_l2_gate=native and bool(args.native_l2_gate),
+            native_l2_down=native and bool(args.native_l2_down),
         )
         if slices.read(path / "server.json")["model_path"] != info["model_path"] or any(
             slices.read(path / f"DONE_TP{i}.json").get("worker_pid")
@@ -93,7 +94,7 @@ def replay(args):
         values = {k: wide(pre_row(path, k + ".wide", pos, sha)) for k in BOUNDARIES}
         return path, values
 
-    natural, p = capture(native=bool(args.native_l2_gate))
+    natural, p = capture(native=True)
     x = partials(natural, PARTIAL, pos, sha)
     total = predict(tree, x.float()).bfloat16()
     expected = (total.float() + p[INCOMING].float()).bfloat16()
@@ -128,9 +129,7 @@ def replay(args):
         flush=True,
     )
     for name, override in (("control", x), ("decode_order", sent)):
-        path, m = capture(
-            override, native=bool(args.native_l2_gate) and name == "decode_order"
-        )
+        path, m = capture(override, native=name == "decode_order")
         if (
             not torch.equal(
                 partials(path, "L0_attn0.original_local_output", pos, sha), x
@@ -207,6 +206,10 @@ def replay(args):
         from gpqa_l2_gate_native import analyze
 
         analyze(out, args.native_l2_gate)
+    if args.native_l2_down:
+        from gpqa_l2_down_native import analyze
+
+        analyze(out, args.native_l2_down)
 
 
 def main():
@@ -222,13 +225,26 @@ def main():
         action="store_true",
         help="Capture all channels of the L2 dense1 target row during prefill replay.",
     )
-    cli.add_argument(
+    probes = cli.add_mutually_exclusive_group()
+    probes.add_argument(
+        "--native-l2-down",
+        type=Path,
+        metavar="BASELINE_RUN",
+        help="Capture L2 dense1 down_proj operands and compare against a prior wide replay.",
+    )
+    probes.add_argument(
         "--native-l2-gate",
         type=Path,
         metavar="BASELINE_RUN",
         help="Capture actual L2 gate/up GEMM operands and compare with this prior wide FP8 replay.",
     )
     args = cli.parse_args()
+    if args.native_l2_down:
+        if args.label != "fp8" or args.tokens != 2048:
+            cli.error("--native-l2-down requires --label fp8 --tokens 2048")
+        if not (args.native_l2_down / "order_replay.json").is_file():
+            cli.error("baseline run must contain order_replay.json")
+        args.wide_l2_dense1 = True
     if args.native_l2_gate:
         if args.label != "fp8" or args.tokens != 2048:
             cli.error("--native-l2-gate requires --label fp8 --tokens 2048")
