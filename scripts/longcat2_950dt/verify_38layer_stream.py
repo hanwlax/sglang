@@ -19,6 +19,7 @@ Run ``--cpu-selftest`` on any CPU host with PyTorch to verify helper logic.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -59,6 +60,35 @@ def _npu_linear(
         s = reader.get_raw(s_key).to(device)
         return npu_w8a8_block_fp8_linear(x, w, s)
     return F.linear(x.to(w.dtype), w)
+
+
+def compare_o_proj_bf16(x, fp8_out, weight_fp32, tail_start, attention_ref, prefix):
+    """Replay only this projection. Both NPU paths see the full, original M x K."""
+    if x.dtype != torch.bfloat16 or weight_fp32.dtype != torch.float32:
+        raise ValueError(f"{prefix}: expected BF16 input and FP32 dequantized weight")
+    weight_bf16 = weight_fp32.to(device=x.device, dtype=torch.bfloat16)
+    bf16_tail = F.linear(x, weight_bf16)[tail_start:].cpu()
+    fp8_tail = fp8_out[tail_start:].cpu()
+    x_tail = x[tail_start:].cpu().float()
+    isolated_ref, sim_act_ref = linear_fp32_and_sim(x_tail, weight_fp32, True)
+    rounded_weight_ref = F.linear(x_tail, weight_bf16.cpu().float())
+    values = (bf16_tail, fp8_tail, isolated_ref, sim_act_ref, rounded_weight_ref, attention_ref)
+    if any(t.shape != isolated_ref.shape or not torch.isfinite(t).all() for t in values):
+        raise ValueError(f"{prefix}: nonfinite value or unexpected output shape")
+    return {
+        "module": prefix,
+        "input_shape": list(x.shape),
+        "tail_rows": len(x_tail),
+        "bf16_weight_dtype": str(weight_bf16.dtype),
+        "fp8_vs_no_act_quant_rel": compare_stats(fp8_tail, isolated_ref)["rel_l2"],
+        "bf16_vs_no_act_quant_rel": compare_stats(bf16_tail, isolated_ref)["rel_l2"],
+        "sim_act_quant_only_rel": compare_stats(sim_act_ref, isolated_ref)["rel_l2"],
+        "fp8_vs_sim_act_quant_rel": compare_stats(fp8_tail, sim_act_ref)["rel_l2"],
+        "weight_cast_only_rel": compare_stats(rounded_weight_ref, isolated_ref)["rel_l2"],
+        "bf16_vs_rounded_weight_ref_rel": compare_stats(bf16_tail, rounded_weight_ref)["rel_l2"],
+        "attention_fp8_vs_fp32_rel": compare_stats(fp8_tail, attention_ref)["rel_l2"],
+        "attention_bf16_vs_fp32_rel": compare_stats(bf16_tail, attention_ref)["rel_l2"],
+    }
 
 
 class _RMSHolder:
@@ -181,6 +211,7 @@ def run_streaming_38layer(
     expert_chunk: int,
     report_out: Optional[Path],
     dissect_attn: bool = False,
+    compare_bf16_o_proj: bool = False,
 ) -> int:
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -484,6 +515,14 @@ def run_streaming_38layer(
                 "idx_overlap": idx_overlap,
                 "idx_missing_local": idx_missing_local,
             }
+            if compare_bf16_o_proj:
+                prefix = f"{ap}.o_proj"
+                if not fo:
+                    raise ValueError(f"{prefix}: missing block-FP8 checkpoint scales")
+                info["o_proj_ab"] = compare_o_proj_bf16(
+                    v_bmm_d, o_out_d, wo, tail_start, ref_o_f, prefix
+                )
+                print("O_PROJ_AB", json.dumps(info["o_proj_ab"], allow_nan=False), flush=True)
             if dissect_attn:
                 # Isolated per-stage error (each stage receives NPU's actual input)
                 q_lora_npu = q_lora_d[tail_start:].cpu()
@@ -732,7 +771,12 @@ def run_streaming_38layer(
 
     if report_out is not None:
         report_out.parent.mkdir(parents=True, exist_ok=True)
-        report_out.write_text(json.dumps({"seq_len": seq_len, "layers": layer_reports}, indent=2))
+        report = {"seq_len": seq_len, "layers": layer_reports}
+        if compare_bf16_o_proj:
+            report["input_ids_sha256_le_i32"] = hashlib.sha256(
+                input_ids_cpu.numpy().astype("<i4", copy=False).tobytes()
+            ).hexdigest()
+        report_out.write_text(json.dumps(report, indent=2))
         print(f"[STREAM 38L] Report saved to {report_out}")
 
     return 1 if any_warn else 0
@@ -745,6 +789,14 @@ def run_cpu_selftest() -> int:
     assert paged.shape == (3, 128, 1, 64)
     assert bt.tolist() == [[0, 1, 2]]
     assert torch.equal(paged.reshape(-1, 1, 64)[:300], x)
+    # Exact identity weight leaves only the explicitly injected FP8-arm shift.
+    x = torch.ones(3, 128, dtype=torch.bfloat16)
+    observed = x.clone()
+    observed[0] = 3
+    observed[-1] = 2
+    ab = compare_o_proj_bf16(x, observed, torch.eye(128), 2, x[-1:].float(), "test.o_proj")
+    assert ab["fp8_vs_no_act_quant_rel"] == 1 and ab["bf16_vs_no_act_quant_rel"] == 0
+    assert ab["attention_fp8_vs_fp32_rel"] == 1 and ab["attention_bf16_vs_fp32_rel"] == 0
     print("[CPU SELFTEST] PASS")
     return 0
 
@@ -764,6 +816,8 @@ def main() -> int:
     parser.add_argument("--expert-chunk", type=int, default=64, help="Max experts resident on NPU per GMM chunk")
     parser.add_argument("--report-out", type=Path, default=None, help="Optional JSON report path")
     parser.add_argument("--dissect-attn", action="store_true", help="Print per-stage isolated attention error breakdown")
+    parser.add_argument("--compare-bf16-o-proj", action="store_true",
+                        help="Replay each FP8 o_proj with BF16 on identical inputs; propagate the original FP8 output")
     parser.add_argument("--cpu-selftest", action="store_true", help="Run CPU self-test only")
     args = parser.parse_args()
 
@@ -771,6 +825,8 @@ def main() -> int:
         return run_cpu_selftest()
     if not args.model_path:
         parser.error("--model-path is required unless --cpu-selftest is set")
+    if args.compare_bf16_o_proj and (args.start_layer != 0 or args.end_layer <= 0 or args.tail_tokens <= 0):
+        parser.error("--compare-bf16-o-proj requires --start-layer 0 and positive --end-layer and --tail-tokens")
 
     os.environ.setdefault("SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8", "0")
     device = torch.device(f"npu:{args.device}")
@@ -789,6 +845,7 @@ def main() -> int:
         expert_chunk=args.expert_chunk,
         report_out=args.report_out,
         dissect_attn=args.dissect_attn,
+        compare_bf16_o_proj=args.compare_bf16_o_proj,
     )
 
 
