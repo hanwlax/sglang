@@ -74,6 +74,40 @@ def block_deltas(cases, cuts):
     return rows
 
 
+def read_cut(run, cut, ids, start):
+    path = run / f"cut_L{cut:02d}.json"
+    data = json.loads(path.read_text())
+    if data["cut"] != cut:
+        raise ValueError(f"Wrong cut in {path}")
+    return focus_rows(data["pairs"], data["scores"], ids, start), data.get("device")
+
+
+def merge_results(run, cases, cuts, ids, start, meta, *, print_cuts):
+    devices = {}
+    for cut in cuts:
+        row, device = read_cut(run, cut, ids, start)
+        cases[f"fp8_through_L{cut:02d}"] = row
+        # Before parallel workers, every cut used the device recorded in meta.json.
+        devices[str(cut)] = meta["device"] if device is None else device
+        if print_cuts:
+            print("CUT", cut, json.dumps(row), flush=True)
+    blocks = block_deltas(cases, [*cuts, 35])
+    for row in blocks:
+        print("BLOCK", json.dumps(row), flush=True)
+    save(
+        run,
+        "comparison.json",
+        {
+            "meta": meta,
+            "cuts": cuts,
+            "cut_devices": devices,
+            "cases": cases,
+            "blocks": blocks,
+        },
+    )
+    print("REPORT", run / "comparison.json", flush=True)
+
+
 @torch.no_grad()
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
@@ -89,11 +123,37 @@ def main():
         nargs="+",
         help="Last FP8 layer at each new cut (default 11 23)",
     )
-    cli.add_argument(
+    directories = cli.add_mutually_exclusive_group()
+    directories.add_argument(
         "--resume-dir", type=Path, help="Resume or add cuts to a prefix_blocks_ run"
+    )
+    directories.add_argument(
+        "--create-dir", type=Path, help="Initialize a fresh run here"
+    )
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Save the shared FP8 boundary tensors",
+    )
+    mode.add_argument(
+        "--score-cut",
+        type=int,
+        metavar="N",
+        help="Score one prepared boundary on this device",
+    )
+    mode.add_argument(
+        "--merge-only",
+        action="store_true",
+        help="Combine completed cut files without NPU work",
     )
     cli.add_argument("--device", type=int, default=0)
     args = cli.parse_args()
+    consumer = args.score_cut is not None or args.merge_only
+    if consumer and (not args.resume_dir or args.cuts):
+        cli.error(
+            "--score-cut and --merge-only require --resume-dir and use its saved cuts"
+        )
     if args.cuts and not all(0 <= c < 35 for c in args.cuts):
         cli.error(
             "Each cut must be in 0..34; the measured L35 cut is included automatically"
@@ -154,15 +214,21 @@ def main():
     )
     if os.environ["SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8"] != prior["requant_block_fp8"]:
         raise ValueError("FP8 reference setting differs from the swap archive")
-    # A resumed boundary readout runs NPU ops before the first streamed layer.
-    import sgl_kernel_npu  # noqa: F401 - register bundled CANN vendors first
-    import torch_npu
-
-    dev = torch.device(f"npu:{args.device}")
-    torch.npu.set_device(dev)
-    run = args.resume_dir or Path(
-        tempfile.mkdtemp(prefix="prefix_blocks_", dir=args.suffix_report.parent)
-    )
+    if args.create_dir:
+        run = args.create_dir
+        run.mkdir(exist_ok=True)
+        if any(
+            p.name != ".parallel.lock"
+            and not (p.is_dir() and p.name.startswith("logs_"))
+            for p in run.iterdir()
+        ):
+            raise ValueError(
+                f"Refusing to initialize a nonempty experiment directory: {run}"
+            )
+    else:
+        run = args.resume_dir or Path(
+            tempfile.mkdtemp(prefix="prefix_blocks_", dir=args.suffix_report.parent)
+        )
     meta = {
         "protocol": "fp8_prefix_int8_suffix_v1",
         "device": args.device,
@@ -170,21 +236,42 @@ def main():
         "suffix_sha256": hashlib.sha256(suffix_bytes).hexdigest(),
     }
     if args.resume_dir:
-        if json.loads((run / "meta.json").read_text()) != meta:
+        existing = json.loads((run / "meta.json").read_text())
+        if consumer or args.prepare_only:
+            # Parallel phases may resume on other cards. Preserve the original run identity.
+            meta["device"] = existing["device"]
+        if existing != meta:
             raise ValueError("Resume metadata differs")
     else:
         save(run, "meta.json", meta)
     plan = run / "cuts.json"
-    old_cuts = json.loads(plan.read_text()) if plan.exists() else []
-    cuts = sorted(set(old_cuts + (args.cuts or old_cuts or [11, 23])))
-    save(run, plan.name, cuts)
+    if consumer:
+        cuts = json.loads(plan.read_text())
+    else:
+        old_cuts = json.loads(plan.read_text()) if plan.exists() else []
+        cuts = sorted(set(old_cuts + (args.cuts or old_cuts or [11, 23])))
+        save(run, plan.name, cuts)
     print("RUN", run, "CUTS", cuts, flush=True)
+    if args.merge_only:
+        merge_results(run, cases, cuts, ids, start, meta, print_cuts=True)
+        return
+    if args.score_cut is not None:
+        if args.score_cut not in cuts:
+            raise ValueError(f"Requested cut {args.score_cut} is absent from {plan}")
+        cuts = [args.score_cut]
 
+    # Restored boundary readouts use the NPU before the first streamed layer.
+    import sgl_kernel_npu  # noqa: F401 - register bundled CANN vendors first
+    import torch_npu
+
+    dev = torch.device(f"npu:{args.device}")
+    torch.npu.set_device(dev)
     token_ids = torch.tensor(ids, dtype=torch.int32)
     chunk = comp["expert_chunk"]
-    ir = Int8Reader(models["int8"])
-    if ir.preflight() != comp["scale_counts"]:
-        raise ValueError("INT8 scale coverage differs")
+    if not args.prepare_only:
+        ir = Int8Reader(models["int8"])
+        if ir.preflight() != comp["scale_counts"]:
+            raise ValueError("INT8 scale coverage differs")
     fr, norm, _ = effective_reader(models["fp8"])
     eps = float(fr.config.get("rms_norm_eps", 1e-5))
 
@@ -207,10 +294,17 @@ def main():
         return buf
 
     # One prefix pass on a fresh run. When refining, restore the closest earlier saved state.
-    missing = [c for c in cuts if not state_path(c).exists()]
+    missing = [
+        c
+        for c in cuts
+        if not state_path(c).exists() and not (run / f"cut_L{c:02d}.json").exists()
+    ]
+    if args.score_cut is not None and missing:
+        raise ValueError(f"Missing prepared FP8 tensor: {state_path(args.score_cut)}")
     regions = {}
+    available = [c for c in cuts if state_path(c).exists()]
     for c in missing:
-        prev = max((s for s in cuts if s < c and s not in missing), default=-1)
+        prev = max((s for s in available if s < c), default=-1)
         regions.setdefault(prev, []).append(c)
 
     def capture(layer, hidden):
@@ -235,44 +329,43 @@ def main():
             record_layer_hidden=capture,
         )
 
+    if args.prepare_only:
+        print("PREPARED", run, flush=True)
+        return
+
     for c in cuts:
-        name = f"fp8_through_L{c:02d}"
         path = run / f"cut_L{c:02d}.json"
         if path.exists():
-            data = json.loads(path.read_text())
-        else:
-            state = load_boundary(c)
-            scorer = Int8Suffix("int8", ids, marks)
-            scorer.modules = MODULES[2 * (c + 1) :]
-            run_streaming_38layer(
-                models["int8"],
-                dev,
-                token_ids,
-                c + 1,
-                38,
-                1,
-                chunk,
-                None,
-                initial_hidden=state,
-                int8_reader=ir,
-                loop_replay=scorer,
-            )
-            data = {"cut": c, "pairs": scorer.pairs, "scores": scorer.scores}
-        if data["cut"] != c:
-            raise ValueError(f"Wrong cut in {path}")
-        cases[name] = focus_rows(data["pairs"], data["scores"], ids, start)
-        if not path.exists():
-            save(run, path.name, data)
-        print("CUT", c, json.dumps(cases[name]), flush=True)
-    blocks = block_deltas(cases, [*cuts, 35])
-    for row in blocks:
-        print("BLOCK", json.dumps(row), flush=True)
-    save(
-        run,
-        "comparison.json",
-        {"meta": meta, "cuts": cuts, "cases": cases, "blocks": blocks},
-    )
-    print("REPORT", run / "comparison.json", flush=True)
+            row, _ = read_cut(run, c, ids, start)
+            print("CUT", c, json.dumps(row), flush=True)
+            continue
+        state = load_boundary(c)
+        scorer = Int8Suffix("int8", ids, marks)
+        scorer.modules = MODULES[2 * (c + 1) :]
+        run_streaming_38layer(
+            models["int8"],
+            dev,
+            token_ids,
+            c + 1,
+            38,
+            1,
+            chunk,
+            None,
+            initial_hidden=state,
+            int8_reader=ir,
+            loop_replay=scorer,
+        )
+        row = focus_rows(scorer.pairs, scorer.scores, ids, start)
+        data = {
+            "cut": c,
+            "device": args.device,
+            "pairs": scorer.pairs,
+            "scores": scorer.scores,
+        }
+        save(run, path.name, data)
+        print("CUT", c, json.dumps(row), flush=True)
+    if args.score_cut is None:
+        merge_results(run, cases, cuts, ids, start, meta, print_cuts=False)
 
 
 if __name__ == "__main__":
