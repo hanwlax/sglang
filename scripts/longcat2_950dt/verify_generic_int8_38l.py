@@ -9,9 +9,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-
 from checkpoint_paths import checkpoint_path
-from verify_38layer_stream import run_streaming_38layer
+from verify_38layer_stream import dense_gate_up_activation, run_streaming_38layer
 from verify_cpu_ref import SafetensorsReader
 from verify_generic_o_proj_38l import (
     HISTORY_SHA,
@@ -107,28 +106,25 @@ class Int8Reader(SafetensorsReader):
             )
         return w, s.reshape(-1)
 
+    def dense_linear(self, value, prefix):
+        from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+
+        weight, scale = self.operands(prefix)
+        if scale is None:
+            return F.linear(value, weight.to(device=value.device, dtype=value.dtype))
+        q, sx = torch.ops.npu.npu_dynamic_quant(value)
+        wt = npu_format_cast(weight.T.contiguous().to(value.device))
+        return torch.ops.npu.npu_quant_matmul(
+            q,
+            wt,
+            scale.to(value.device, torch.float32),
+            pertoken_scale=sx.flatten(),
+            output_dtype=value.dtype,
+        )
+
     def dense_mlp(self, x, prefix):
-        def linear(value, part):
-            from sglang.srt.hardware_backend.npu.utils import npu_format_cast
-
-            weight, scale = self.operands(f"{prefix}.{part}")
-            if scale is None:
-                return F.linear(
-                    value, weight.to(device=value.device, dtype=value.dtype)
-                )
-            q, sx = torch.ops.npu.npu_dynamic_quant(value)
-            wt = npu_format_cast(weight.T.contiguous().to(value.device))
-            return torch.ops.npu.npu_quant_matmul(
-                q,
-                wt,
-                scale.to(value.device, torch.float32),
-                pertoken_scale=sx.flatten(),
-                output_dtype=value.dtype,
-            )
-
-        gate = linear(x, "gate_proj")
-        up = linear(x, "up_proj")
-        return linear((F.silu(gate.float()) * up.float()).to(x.dtype), "down_proj")
+        activation = dense_gate_up_activation(x, self, prefix, int8=True)
+        return self.dense_linear(activation, f"{prefix}.down_proj")
 
     def expert_mlp(self, x, prefixes, counts):
         # Each run has one operand format. Group counts and token slices must move together.

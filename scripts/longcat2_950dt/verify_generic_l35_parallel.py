@@ -49,12 +49,15 @@ def summarize(cases):
 def run_prepared_cases(run, command, devices, specs, selection_key, logs, lock_fd):
     print("RUN", run, "DEVICES", devices, "LOGS", logs, flush=True)
     launch_stage(command, "prepare", devices[0], ["--prepare"], logs, lock_fd)
+    meta_bytes = (run / "meta.json").read_bytes()
+    metadata = json.loads(meta_bytes)
+    if callable(specs):
+        specs = specs(metadata)
 
     def score(device, arm):
         launch_stage(command, arm, device, ["--arm", arm], logs, lock_fd)
 
     distribute(devices, list(specs), score)
-    meta_bytes = (run / "meta.json").read_bytes()
     digest = hashlib.sha256(meta_bytes).hexdigest()
     cases, case_devices = {}, {}
     for arm, selection in specs.items():
@@ -67,7 +70,7 @@ def run_prepared_cases(run, command, devices, specs, selection_key, logs, lock_f
             raise ValueError(f"{arm} does not match the prepared operands or selection")
         cases[arm], case_devices[arm] = data["focus"], data["device"]
     return {
-        "meta": json.loads(meta_bytes),
+        "meta": metadata,
         "prepared_sha256": digest,
         "devices_by_arm": case_devices,
         "cases": cases,

@@ -63,6 +63,31 @@ def _npu_linear(
     return F.linear(x.to(w.dtype), w)
 
 
+def dense0_post_attention_norm(post_attn, reader, layer_prefix):
+    """Return the live dense0 input and the exact weight and epsilon used to compute it."""
+    import torch_npu
+
+    weight = reader.get_raw(f"{layer_prefix}.post_attention_layernorm.0.weight").to(
+        device=post_attn.device, dtype=torch.bfloat16
+    )
+    eps = float(reader.config.get("rms_norm_eps", 1e-5))
+    normalized = torch_npu.npu_rms_norm(post_attn, weight, eps)[0]
+    return normalized, weight, eps
+
+
+def dense_projection(x, reader, projection_prefix, *, int8=False):
+    """Apply a streamed dense projection with the selected checkpoint's native path."""
+    if int8:
+        return reader.dense_linear(x, projection_prefix)
+    return _npu_linear(x, reader, projection_prefix, x.device)
+
+
+def dense_gate_up_activation(x, reader, mlp_prefix, *, int8=False):
+    gate = dense_projection(x, reader, f"{mlp_prefix}.gate_proj", int8=int8)
+    up = dense_projection(x, reader, f"{mlp_prefix}.up_proj", int8=int8)
+    return (F.silu(gate.float()) * up.float()).to(x.dtype if int8 else torch.bfloat16)
+
+
 def compare_o_proj_bf16(x, fp8_out, weight_fp32, tail_start, attention_ref, prefix):
     """Replay only this projection. Both NPU paths see the full, original M x K."""
     if x.dtype != torch.bfloat16 or weight_fp32.dtype != torch.float32:
@@ -648,10 +673,8 @@ def run_streaming_38layer(
             mp = f"{lp}.mlps.{d_idx}"
             if int8_reader is not None:
                 return int8_reader.dense_mlp(x_in_d, mp), {}
-            g_d = _npu_linear(x_in_d, reader, f"{mp}.gate_proj", device)
-            u_d = _npu_linear(x_in_d, reader, f"{mp}.up_proj", device)
-            act_d = (F.silu(g_d.float()) * u_d.float()).to(torch.bfloat16)
-            out_d = _npu_linear(act_d, reader, f"{mp}.down_proj", device)
+            act_d = dense_gate_up_activation(x_in_d, reader, mp)
+            out_d = dense_projection(act_d, reader, f"{mp}.down_proj")
             xt = x_in_d[tail_start:].cpu()
             wg, fg = reader.get_linear_weight(f"{mp}.gate_proj")
             wu, fu = reader.get_linear_weight(f"{mp}.up_proj")
@@ -678,8 +701,7 @@ def run_streaming_38layer(
                 post_attn0_d = hidden_d
 
         if resume_after != "dense0":
-            ln0_post_w = reader.get_raw(f"{lp}.post_attention_layernorm.0.weight").to(device=device, dtype=torch.bfloat16)
-            x_post0_d = torch_npu.npu_rms_norm(post_attn0_d, ln0_post_w, eps)[0]
+            x_post0_d, _, _ = dense0_post_attention_norm(post_attn0_d, reader, lp)
 
         if record_residual_stage is not None:
             if resume_after == "dense0":
