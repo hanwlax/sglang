@@ -15,7 +15,6 @@ from verify_38layer_stream import run_streaming_38layer
 from verify_cpu_ref import SafetensorsReader
 from verify_generic_o_proj_38l import (
     HISTORY_SHA,
-    MODULES,
     PROBE,
     LoopReplay,
     load_history,
@@ -190,7 +189,7 @@ def grouped(x, counts, operands):
 
 class Int8Window(LoopReplay):
     def project(self, x, reader, prefix, linear):
-        if prefix != MODULES[len(self.executed)]:
+        if prefix != self.modules[len(self.executed)]:
             raise ValueError(f"Unexpected attention projection: {prefix}")
         result = linear(x, reader, prefix, x.device)
         self.executed.append(prefix)
