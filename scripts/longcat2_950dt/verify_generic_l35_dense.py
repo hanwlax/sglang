@@ -202,6 +202,55 @@ def validate_case(row, arm, prepared, source):
         raise ValueError(f"{arm} has inconsistent operands, control or scores")
 
 
+def inputs(source, dev):
+    readers = {
+        "fp8": SafetensorsReader(source.models["fp8"]),
+        "int8": Int8Reader(source.models["int8"]),
+    }
+    if readers["int8"].preflight() != source.comparison["scale_counts"]:
+        raise ValueError("INT8 scale coverage differs from the archive")
+    hidden = checked_tensor(*source.operands["attn0.pt"]).to(dev)
+    if (
+        hidden.shape != (len(source.ids), readers["fp8"].config["hidden_size"])
+        or hidden.dtype != torch.bfloat16
+    ):
+        raise ValueError("Expected the archived full-sequence BF16 L35 attn0 output")
+    return readers, hidden
+
+
+def int8_suffix_scorer(source, dev, reader, hidden_shape):
+    topk = checked_tensor(*source.operands["attn0_topk.pt"])
+    dense = checked_tensor(*source.operands["int8_dense1.pt"]).to(dev)
+    moe = checked_tensor(*source.operands["int8_moe_with_identity.pt"]).to(dev)
+    if any(x.shape != hidden_shape or x.dtype != torch.bfloat16 for x in (dense, moe)):
+        raise ValueError("Wrong shape or dtype for fixed INT8 merge terms")
+    tokens = torch.tensor(source.ids, dtype=torch.int32)
+
+    def stream(fmt, start, end, boundary, **kwargs):
+        if fmt != "int8":
+            raise ValueError(
+                "All paths after the dense0 cut must use the INT8 checkpoint"
+            )
+        run_streaming_38layer(
+            source.models[fmt],
+            dev,
+            tokens,
+            start,
+            end,
+            1,
+            source.comparison["expert_chunk"],
+            None,
+            initial_hidden=boundary,
+            int8_reader=reader,
+            **kwargs,
+        )
+
+    def score_cut(cut):
+        return score(cut, topk, dense, moe, source, stream)
+
+    return score_cut
+
+
 @torch.no_grad()
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
@@ -246,18 +295,7 @@ def main():
 
     dev = torch.device(f"npu:{args.device}")
     torch.npu.set_device(dev)
-    readers = {
-        "fp8": SafetensorsReader(source.models["fp8"]),
-        "int8": Int8Reader(source.models["int8"]),
-    }
-    if readers["int8"].preflight() != source.comparison["scale_counts"]:
-        raise ValueError("INT8 scale coverage differs from the archive")
-    hidden = checked_tensor(*source.operands["attn0.pt"]).to(dev)
-    if (
-        hidden.shape != (len(source.ids), readers["fp8"].config["hidden_size"])
-        or hidden.dtype != torch.bfloat16
-    ):
-        raise ValueError("Expected the archived full-sequence BF16 L35 attn0 output")
+    readers, hidden = inputs(source, dev)
     normalized, norm = norm_observations(hidden, readers)
     projections = projection_metadata(readers)
     if args.prepare:
@@ -272,31 +310,7 @@ def main():
         raise ValueError(
             f"{arm}: full-sequence RMSNorm or projection operands changed since prepare"
         )
-    topk = checked_tensor(*source.operands["attn0_topk.pt"])
-    dense = checked_tensor(*source.operands["int8_dense1.pt"]).to(dev)
-    moe = checked_tensor(*source.operands["int8_moe_with_identity.pt"]).to(dev)
-    if any(x.shape != hidden.shape or x.dtype != hidden.dtype for x in (dense, moe)):
-        raise ValueError("Wrong shape or dtype for fixed INT8 merge terms")
-    tokens = torch.tensor(source.ids, dtype=torch.int32)
-
-    def stream(fmt, start, end, boundary, **kwargs):
-        if fmt != "int8":
-            raise ValueError(
-                "All paths after the dense0 cut must use the INT8 checkpoint"
-            )
-        run_streaming_38layer(
-            source.models[fmt],
-            dev,
-            tokens,
-            start,
-            end,
-            1,
-            source.comparison["expert_chunk"],
-            None,
-            initial_hidden=boundary,
-            int8_reader=readers["int8"],
-            **kwargs,
-        )
+    score_cut = int8_suffix_scorer(source, dev, readers["int8"], hidden.shape)
 
     control = CONTROL.get(arm)
     control_readout = None
@@ -313,14 +327,14 @@ def main():
     del hidden, normalized
 
     if control is not None:
-        control_readout = score(native, topk, dense, moe, source, stream)
+        control_readout = score_cut(native)
         if control_readout != source.endpoints[control]:
             raise ValueError(
                 f"{arm}: {control} differs from archived 96 scores or three fixed pairs"
             )
         print("VERIFIED", control, "96 scores and 3 pairs", flush=True)
         del native
-    readout = score(mixed, topk, dense, moe, source, stream)
+    readout = score_cut(mixed)
     focus = focus_rows(
         readout["pairs"],
         readout["scores"],

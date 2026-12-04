@@ -82,10 +82,14 @@ def dense_projection(x, reader, projection_prefix, *, int8=False):
     return _npu_linear(x, reader, projection_prefix, x.device)
 
 
+def dense_activation_from_gate_up(gate, up, dtype):
+    return (F.silu(gate.float()) * up.float()).to(dtype)
+
+
 def dense_gate_up_activation(x, reader, mlp_prefix, *, int8=False):
     gate = dense_projection(x, reader, f"{mlp_prefix}.gate_proj", int8=int8)
     up = dense_projection(x, reader, f"{mlp_prefix}.up_proj", int8=int8)
-    return (F.silu(gate.float()) * up.float()).to(x.dtype if int8 else torch.bfloat16)
+    return dense_activation_from_gate_up(gate, up, x.dtype if int8 else torch.bfloat16)
 
 
 def compare_o_proj_bf16(x, fp8_out, weight_fp32, tail_start, attention_ref, prefix):
