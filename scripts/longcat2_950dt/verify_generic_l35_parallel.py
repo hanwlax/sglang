@@ -46,6 +46,43 @@ def summarize(cases):
     return result
 
 
+def run_prepared_cases(run, command, devices, specs, selection_key, logs, lock_fd):
+    print("RUN", run, "DEVICES", devices, "LOGS", logs, flush=True)
+    launch_stage(command, "prepare", devices[0], ["--prepare"], logs, lock_fd)
+
+    def score(device, arm):
+        launch_stage(command, arm, device, ["--arm", arm], logs, lock_fd)
+
+    distribute(devices, list(specs), score)
+    meta_bytes = (run / "meta.json").read_bytes()
+    digest = hashlib.sha256(meta_bytes).hexdigest()
+    cases, case_devices = {}, {}
+    for arm, selection in specs.items():
+        data = json.loads((run / f"arm_{arm}.json").read_text())
+        if (data["arm"], data["prepared_sha256"], tuple(data[selection_key])) != (
+            arm,
+            digest,
+            selection,
+        ):
+            raise ValueError(f"{arm} does not match the prepared operands or selection")
+        cases[arm], case_devices[arm] = data["focus"], data["device"]
+    return {
+        "meta": json.loads(meta_bytes),
+        "prepared_sha256": digest,
+        "devices_by_arm": case_devices,
+        "cases": cases,
+    }
+
+
+def save_comparison(run, summary):
+    with tempfile.NamedTemporaryFile("w", dir=run, delete=False) as tmp:
+        json.dump(summary, tmp, allow_nan=False, indent=2)
+        tmp.write("\n")
+    out = run / "comparison.json"
+    Path(tmp.name).replace(out)
+    return out
+
+
 def run_experiment(args):
     report = args.prefix_report.resolve(strict=True)
     run = (
@@ -65,43 +102,18 @@ def run_experiment(args):
         str(run),
     ]
     with experiment_logs(run) as (logs, lock_fd):
-        print("RUN", run, "DEVICES", devices, "LOGS", logs, flush=True)
-        launch_stage(command, "prepare", devices[0], ["--prepare"], logs, lock_fd)
-
-        def score(device, arm):
-            launch_stage(command, arm, device, ["--arm", arm], logs, lock_fd)
-
-        distribute(devices, list(FP8_TERMS), score)
-        meta_bytes = (run / "meta.json").read_bytes()
-        digest = hashlib.sha256(meta_bytes).hexdigest()
-        cases, case_devices = {}, {}
-        for arm, fp8_terms in FP8_TERMS.items():
-            data = json.loads((run / f"arm_{arm}.json").read_text())
-            if (data["arm"], data["prepared_sha256"], tuple(data["fp8_terms"])) != (
-                arm,
-                digest,
-                fp8_terms,
-            ):
-                raise ValueError(
-                    f"{arm} does not match the prepared operands or selection"
-                )
-            cases[arm], case_devices[arm] = data["focus"], data["device"]
-
+        scored = run_prepared_cases(
+            run, command, devices, FP8_TERMS, "fp8_terms", logs, lock_fd
+        )
+        cases = scored["cases"]
         effects = summarize(cases)
         summary = {
-            "meta": json.loads(meta_bytes),
-            "prepared_sha256": digest,
+            **scored,
             "fp8_terms": FP8_TERMS,
-            "devices_by_arm": case_devices,
-            "cases": cases,
             "effects": effects,
             "elapsed_s_this_invocation": round(monotonic() - start, 1),
         }
-        with tempfile.NamedTemporaryFile("w", dir=run, delete=False) as tmp:
-            json.dump(summary, tmp, allow_nan=False, indent=2)
-            tmp.write("\n")
-        out = run / "comparison.json"
-        Path(tmp.name).replace(out)
+        out = save_comparison(run, summary)
         for arm, focus in cases.items():
             print("L35_ARM", arm, json.dumps(focus), flush=True)
         for p, row in effects.items():

@@ -219,7 +219,16 @@ def run_streaming_38layer(
     record_layer_hidden=None,
     initial_hidden=None,
     record_merge=None,
+    record_residual_stage=None,
+    resume_after=None,
+    attn0_topk=None,
 ) -> int:
+    """For a single-layer residual replay, emit (stage, hidden, optional attn0 indices).
+
+    The callback receives live full-sequence device tensors. Resume from a CPU
+    residual after attn0 or dense0 with the matching attention indices. Stop
+    immediately after the attn1 residual, before either remaining merge term.
+    """
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
     from sgl_kernel_npu.moe.zero_experts_compute_identity import (
@@ -265,6 +274,24 @@ def run_streaming_38layer(
     attn_scale = compute_mla_scale(cfg)
 
     seq_len = int(input_ids_cpu.numel())
+    if record_residual_stage is not None:
+        if initial_hidden is None or end_layer != start_layer + 1:
+            raise ValueError("Residual-stage replay requires one restored layer")
+        full_layer_outputs = (loop_replay, record_merge, record_layer_hidden, record_final_hidden, report_out)
+        if any(output is not None for output in full_layer_outputs):
+            raise ValueError("Residual-stage replay stops before the layer output")
+    if resume_after is not None:
+        if record_residual_stage is None or resume_after not in ("attn0", "dense0"):
+            raise ValueError("A sublayer restore requires a residual probe after attn0 or dense0")
+        if (
+            attn0_topk is None
+            or attn0_topk.device.type != "cpu"
+            or attn0_topk.dtype != torch.int32
+            or attn0_topk.shape != (seq_len, index_topk)
+        ):
+            raise ValueError("Expected full CPU int32 attn0 sparse indices at the restored sublayer")
+    elif attn0_topk is not None:
+        raise ValueError("Provide saved attention indices only with a sublayer restore")
     positions_cpu = torch.arange(seq_len, dtype=torch.int64)
     positions_d = positions_cpu.to(device)
     tail_start = max(0, seq_len - tail_tokens)
@@ -287,7 +314,10 @@ def run_streaming_38layer(
         if initial_hidden.device.type != "cpu" or initial_hidden.dtype != torch.bfloat16:
             raise ValueError("Expected a CPU BF16 residual at the restored boundary")
         hidden_d = initial_hidden.to(device)
-        print(f"  [RESTORE] L{start_layer - 1:02d} output -> L{start_layer:02d}", flush=True)
+        if resume_after:
+            print(f"  [RESTORE] L{start_layer:02d} after {resume_after} with attn0 sparse indices", flush=True)
+        else:
+            print(f"  [RESTORE] L{start_layer - 1:02d} output -> L{start_layer:02d}", flush=True)
 
     if record_layer_hidden is not None:
         record_layer_hidden(-1 if initial_hidden is None else start_layer - 1, hidden_d)
@@ -614,13 +644,54 @@ def run_streaming_38layer(
                 )
             return post_res_d, topk_d, info
 
-        # 1) attn0
-        post_attn0_d, topk0_d, rec["attn0"] = _run_attn(0, hidden_d, None)
+        def _run_dense(d_idx: int, x_in_d: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
+            mp = f"{lp}.mlps.{d_idx}"
+            if int8_reader is not None:
+                return int8_reader.dense_mlp(x_in_d, mp), {}
+            g_d = _npu_linear(x_in_d, reader, f"{mp}.gate_proj", device)
+            u_d = _npu_linear(x_in_d, reader, f"{mp}.up_proj", device)
+            act_d = (F.silu(g_d.float()) * u_d.float()).to(torch.bfloat16)
+            out_d = _npu_linear(act_d, reader, f"{mp}.down_proj", device)
+            xt = x_in_d[tail_start:].cpu()
+            wg, fg = reader.get_linear_weight(f"{mp}.gate_proj")
+            wu, fu = reader.get_linear_weight(f"{mp}.up_proj")
+            wd, fd = reader.get_linear_weight(f"{mp}.down_proj")
+            gf, gs = linear_fp32_and_sim(xt, wg, fg)
+            uf, us = linear_fp32_and_sim(xt, wu, fu)
+            df, _ = linear_fp32_and_sim(F.silu(gf) * uf, wd, False)
+            _, ds = linear_fp32_and_sim(F.silu(gs) * us, wd, fd)
+            sf = compare_stats(out_d[tail_start:], df)
+            ss = compare_stats(out_d[tail_start:], ds)
+            return out_d, {"fp32_rel": sf["rel_l2"], "sim_fp8_rel": ss["rel_l2"], "absmax": sf["absmax"]}
 
-        # 2) post_attention_layernorm.0 -> MoE (streamed in expert_chunk batches on NPU!)
-        ln0_post_w = reader.get_raw(f"{lp}.post_attention_layernorm.0.weight").to(device=device, dtype=torch.bfloat16)
-        x_post0_d = torch_npu.npu_rms_norm(post_attn0_d, ln0_post_w, eps)[0]
+        def _post_dense0(post_attn0, normalized):
+            update, metrics = _run_dense(0, normalized)
+            return post_attn0 + update, metrics
 
+        if resume_after is None:
+            post_attn0_d, topk0_d, rec["attn0"] = _run_attn(0, hidden_d, None)
+            if record_residual_stage is not None:
+                record_residual_stage("attn0", post_attn0_d, topk0_d)
+        else:
+            topk0_d = attn0_topk.to(device)
+            if resume_after == "attn0":
+                post_attn0_d = hidden_d
+
+        if resume_after != "dense0":
+            ln0_post_w = reader.get_raw(f"{lp}.post_attention_layernorm.0.weight").to(device=device, dtype=torch.bfloat16)
+            x_post0_d = torch_npu.npu_rms_norm(post_attn0_d, ln0_post_w, eps)[0]
+
+        if record_residual_stage is not None:
+            if resume_after == "dense0":
+                post_d0_d = hidden_d
+            else:
+                post_d0_d, _ = _post_dense0(post_attn0_d, x_post0_d)
+                record_residual_stage("dense0", post_d0_d, None)
+            post_attn1_d, _, _ = _run_attn(1, post_d0_d, topk0_d)
+            record_residual_stage("attn1", post_attn1_d, None)
+            return 0
+
+        # MoE is a sibling of the dense0/attn1 residual path.
         router_w_d = reader.get_raw(f"{lp}.mlp.router.classifier.weight").to(device=device, dtype=torch.float32)
         cbias_d = reader.get_raw(f"{lp}.mlp.router.e_score_correction_bias").to(device=device, dtype=torch.float32)
         r_logits_d = F.linear(x_post0_d.float(), router_w_d)
@@ -732,28 +803,7 @@ def run_streaming_38layer(
             rec["moe"] = {"fp32_rel": st_mf["rel_l2"], "sim_fp8_rel": st_ms["rel_l2"], "absmax": st_mf["absmax"]}
 
         # 3) dense0 -> attn1 -> dense1 + moe_out
-        def _run_dense(d_idx: int, x_in_d: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
-            mp = f"{lp}.mlps.{d_idx}"
-            if int8_reader is not None:
-                return int8_reader.dense_mlp(x_in_d, mp), {}
-            g_d = _npu_linear(x_in_d, reader, f"{mp}.gate_proj", device)
-            u_d = _npu_linear(x_in_d, reader, f"{mp}.up_proj", device)
-            act_d = (F.silu(g_d.float()) * u_d.float()).to(torch.bfloat16)
-            out_d = _npu_linear(act_d, reader, f"{mp}.down_proj", device)
-            xt = x_in_d[tail_start:].cpu()
-            wg, fg = reader.get_linear_weight(f"{mp}.gate_proj")
-            wu, fu = reader.get_linear_weight(f"{mp}.up_proj")
-            wd, fd = reader.get_linear_weight(f"{mp}.down_proj")
-            gf, gs = linear_fp32_and_sim(xt, wg, fg)
-            uf, us = linear_fp32_and_sim(xt, wu, fu)
-            df, _ = linear_fp32_and_sim(F.silu(gf) * uf, wd, False)
-            _, ds = linear_fp32_and_sim(F.silu(gs) * us, wd, fd)
-            sf = compare_stats(out_d[tail_start:], df)
-            ss = compare_stats(out_d[tail_start:], ds)
-            return out_d, {"fp32_rel": sf["rel_l2"], "sim_fp8_rel": ss["rel_l2"], "absmax": sf["absmax"]}
-
-        d0_out_d, rec["dense0"] = _run_dense(0, x_post0_d)
-        post_d0_d = post_attn0_d + d0_out_d
+        post_d0_d, rec["dense0"] = _post_dense0(post_attn0_d, x_post0_d)
         post_attn1_d, _, rec["attn1"] = _run_attn(1, post_d0_d, topk0_d)
         ln1_post_w = reader.get_raw(f"{lp}.post_attention_layernorm.1.weight").to(device=device, dtype=torch.bfloat16)
         x_post1_d = torch_npu.npu_rms_norm(post_attn1_d, ln1_post_w, eps)[0]
