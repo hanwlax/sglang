@@ -67,6 +67,40 @@ def pair_results(start, arms, limit, replay_sha):
     return {"first_divergence_position": divergence, **summaries}
 
 
+def read_arms(directory, position):
+    return {
+        arm: json.loads((directory / f"{arm}_{position}.json").read_bytes())
+        for arm in ARMS
+    }
+
+
+def show_steps(position, arms):
+    for arm in ARMS:
+        for step in arms[arm]["steps"]:
+            print(
+                "GREEDY_SCORE",
+                arm,
+                "start",
+                position,
+                json.dumps(
+                    {
+                        k: step[k]
+                        for k in (
+                            "target_position",
+                            "token_id",
+                            "rank",
+                            "probe_logit",
+                            "competitor_id",
+                            "competitor_logit",
+                            "gap",
+                            "elapsed_s",
+                        )
+                    }
+                ),
+                flush=True,
+            )
+
+
 def run(args):
     started = monotonic()
     report = args.replay_report.resolve(strict=True)
@@ -74,6 +108,10 @@ def run(args):
     out = (
         args.run_dir or report.parent / f"local_greedy_{args.max_new_tokens}"
     ).resolve()
+    prior_dir = getattr(args, "extend_from", None)
+    source = prior_dir.resolve(strict=True) if prior_dir else None
+    if source == out:
+        raise ValueError("Supply a separate output directory for the longer run")
     out.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
@@ -91,6 +129,31 @@ def run(args):
         print(
             "RUN", out, "DEVICES", args.devices[: len(jobs)], "LOGS", logs, flush=True
         )
+        if source is not None:
+            for pos in args.starts:
+                prior = read_arms(source, pos)
+                old_limit = prior[ARMS[0]]["protocol"]["max_new_tokens"]
+                pair_results(pos, prior, old_limit, replay_sha)
+                if not old_limit < args.max_new_tokens:
+                    raise ValueError(
+                        "The extended token budget must exceed the source budget"
+                    )
+                show_steps(pos, prior)
+                for arm, result in prior.items():
+                    if result["finish"] == "length" and len(result["steps"]) >= 2:
+                        additional = args.max_new_tokens - len(result["steps"])
+                        print(
+                            "ETA_ARM",
+                            arm,
+                            "start",
+                            pos,
+                            "new_forwards_from_source",
+                            additional,
+                            "estimated_seconds_from_source",
+                            round(additional * result["steps"][-1]["elapsed_s"]),
+                            flush=True,
+                        )
+            command.extend(["--extend-from", str(source)])
 
         def launch(device, job):
             pos, arm = job
@@ -108,10 +171,11 @@ def run(args):
             raise ValueError("Replay report changed during the local run")
         pairs = {}
         for pos in args.starts:
-            arms = {a: json.loads((out / f"{a}_{pos}.json").read_bytes()) for a in ARMS}
+            arms = read_arms(out, pos)
             pair = pairs[str(pos)] = pair_results(
                 pos, arms, args.max_new_tokens, replay_sha
             )
+            show_steps(pos, arms)
             print("LOCAL_GREEDY", pos, json.dumps(pair), flush=True)
         elapsed = round(monotonic() - started, 1)
         name = (
@@ -126,6 +190,7 @@ def run(args):
                 "method": "greedy_argmax_on_cropped_prefix_layer_stream",
                 "replay_report": str(report),
                 "replay_sha256": replay_sha,
+                "extended_from": str(source) if source else None,
                 "max_new_tokens": args.max_new_tokens,
                 "pairs": pairs,
                 "elapsed_s_this_invocation": elapsed,
@@ -160,6 +225,11 @@ def main():
     )
     cli.add_argument(
         "--run-dir", type=Path, help="Reuse the same output directory to resume"
+    )
+    cli.add_argument(
+        "--extend-from",
+        type=Path,
+        help="Continue from completed worker files in a shorter run directory; use a separate --run-dir",
     )
     args = cli.parse_args()
     if args.max_new_tokens < 1 or min(args.devices) < 0:

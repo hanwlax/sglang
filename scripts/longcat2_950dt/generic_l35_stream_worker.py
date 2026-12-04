@@ -221,26 +221,110 @@ def winner(row):
     return PROBE if row["gap"] > 0 else row["competitor_id"]
 
 
-def generate(*, ids, rows, protocol, eos, out, forward):
-    start, limit = protocol["start"], protocol["max_new_tokens"]
+def archive_comparison(ids, rows, tokens, score):
+    position = len(tokens)
+    if position not in rows or tokens != ids[:position]:
+        return None
+    old = rows[position]
+    old_token = winner(old)
+    return {
+        "token_id": old_token,
+        "gap": old["gap"],
+        "rank": old["rank"],
+        "agrees_greedy": score["token_id"] == old_token,
+        "delta_gap": score["gap"] - old["gap"],
+    }
+
+
+def validate_saved(state, ids, rows, eos):
+    start = state["protocol"]["start"]
+    limit = state["protocol"]["max_new_tokens"]
+    tokens = ids[:start].copy()
+    steps = state["steps"]
+    if len(steps) > limit or state["output_ids"] != [s["token_id"] for s in steps]:
+        raise ValueError("Inconsistent saved greedy trajectory")
+    for i, row in enumerate(steps):
+        gap = row["gap"]
+        if (
+            row["target_position"] != len(tokens)
+            or row["prefix_sha256"] != digest(tokens)
+            or row["token_id"] != winner(row)
+            or type(row["competitor_id"]) is not int
+            or row["competitor_id"] < 0
+            or row["competitor_id"] == PROBE
+            or not math.isfinite(gap)
+            or gap != row["probe_logit"] - row["competitor_logit"]
+            or not 1 <= row["rank"] <= row["last_tied_rank"]
+            or (gap < 0) != (row["rank"] > 1)
+            or (gap > 0) != (row["last_tied_rank"] == 1)
+            or row["archive"] != archive_comparison(ids, rows, tokens, row)
+            or (row["token_id"] in eos and i + 1 != len(steps))
+        ):
+            raise ValueError("Saved greedy step inconsistent with regenerated prefix")
+        tokens.append(row["token_id"])
+    finish = state["finish"]
+    if finish != "running":
+        output = state["output_ids"]
+        if not output or (finish == "length" and len(steps) != limit):
+            raise ValueError("Saved result has an incomplete trajectory")
+        if finish != ("eos" if output[-1] in eos else "length"):
+            raise ValueError("Saved result has an inconsistent stop reason")
+        expected = run_stats(ids[:start], output, finish)
+        if any(state.get(k) != v for k, v in expected.items()):
+            raise ValueError("Saved repeat statistics disagree with generated tokens")
+    return tokens
+
+
+def generate(*, ids, rows, protocol, eos, out, forward, extend_from=None):
+    limit = protocol["max_new_tokens"]
     state = {"protocol": protocol, "steps": [], "output_ids": [], "finish": "running"}
     if out.exists():
         state = json.loads(out.read_bytes())
         if state["protocol"] != protocol:
             raise ValueError(f"Existing result has a different protocol: {out}")
-    tokens = list(ids[:start])
-    steps = state["steps"]
-    if len(steps) > limit or state["output_ids"] != [s["token_id"] for s in steps]:
-        raise ValueError("Inconsistent saved greedy trajectory")
-    for i, row in enumerate(steps):
+    if extend_from is not None:
+        source = extend_from.resolve(strict=True)
+        if out.exists() and source.samefile(out):
+            raise ValueError("Use a separate output directory for the extension")
+        data = source.read_bytes()
+        old = json.loads(data)
+        old_limit = old["protocol"]["max_new_tokens"]
         if (
-            row["target_position"] != len(tokens)
-            or row["prefix_sha256"] != digest(tokens)
-            or row["token_id"] != winner(row)
-            or (row["token_id"] in eos and i + 1 != len(steps))
+            type(old_limit) is not int
+            or not 0 < old_limit < limit
+            or old["protocol"] != {**protocol, "max_new_tokens": old_limit}
+            or old["finish"] not in ("length", "eos")
         ):
-            raise ValueError("Saved greedy step inconsistent with regenerated prefix")
-        tokens.append(row["token_id"])
+            raise ValueError(
+                f"Expected a completed shorter run with the same protocol: {source}"
+            )
+        validate_saved(old, ids, rows, eos)
+        n = len(old["steps"])
+        provenance = {
+            "path": str(source),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "steps": n,
+        }
+        if out.exists():
+            if (
+                state.get("extended_from") != provenance
+                or state["steps"][:n] != old["steps"]
+            ):
+                raise ValueError(
+                    f"Existing continuation differs from its source: {source}"
+                )
+        else:
+            state.update(
+                steps=old["steps"],
+                output_ids=old["output_ids"],
+                extended_from=provenance,
+            )
+            save(out.parent, out.name, state)
+        print(
+            "EXTEND", protocol["arm"], "reused_steps", n, "source", source, flush=True
+        )
+    tokens = validate_saved(state, ids, rows, eos)
+    steps = state["steps"]
     while len(steps) < limit and (not steps or steps[-1]["token_id"] not in eos):
         position = len(tokens)
         t = monotonic()
@@ -251,21 +335,11 @@ def generate(*, ids, rows, protocol, eos, out, forward):
             or score["gap"] != score["probe_logit"] - score["competitor_logit"]
         ):
             raise ValueError(f"Greedy token and score disagree at {position}")
-        archive = None
-        if position in rows and tokens == ids[:position]:
-            old = rows[position]
-            archive = {
-                "token_id": winner(old),
-                "gap": old["gap"],
-                "rank": old["rank"],
-                "agrees_greedy": score["token_id"] == winner(old),
-                "delta_gap": score["gap"] - old["gap"],
-            }
         step = dict(
             **score,
             target_position=position,
             prefix_sha256=digest(tokens),
-            archive=archive,
+            archive=archive_comparison(ids, rows, tokens, score),
             elapsed_s=round(monotonic() - t, 2),
         )
         steps.append(step)
@@ -275,7 +349,7 @@ def generate(*, ids, rows, protocol, eos, out, forward):
         print("STREAM_GREEDY_STEP", protocol["arm"], json.dumps(step), flush=True)
     output = state["output_ids"]
     state["finish"] = "eos" if output[-1] in eos else "length"
-    state.update(run_stats(ids[:start], output, state["finish"]))
+    state.update(run_stats(ids[: protocol["start"]], output, state["finish"]))
     save(out.parent, out.name, state)
     return state
 
@@ -284,6 +358,9 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--replay-report", type=Path, required=True)
     cli.add_argument("--run-dir", type=Path, required=True)
+    cli.add_argument(
+        "--extend-from", type=Path, help="Directory of a completed shorter run"
+    )
     cli.add_argument("--arm", choices=ARMS, required=True)
     cli.add_argument("--start", type=int, choices=STARTS, required=True)
     cli.add_argument("--max-new-tokens", type=int, required=True)
@@ -348,7 +425,15 @@ def main():
     with out.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         generate(
-            ids=ids, rows=rows, protocol=protocol, eos=eos, out=out, forward=forward
+            ids=ids,
+            rows=rows,
+            protocol=protocol,
+            eos=eos,
+            out=out,
+            forward=forward,
+            extend_from=args.extend_from / out.name
+            if args.extend_from is not None
+            else None,
         )
     print("REPORT", out, flush=True)
 
