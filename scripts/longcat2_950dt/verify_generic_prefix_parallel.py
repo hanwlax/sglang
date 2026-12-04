@@ -7,9 +7,53 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 BACKEND = Path(__file__).with_name("verify_generic_prefix_blocks.py").resolve()
+
+
+@contextmanager
+def experiment_logs(run):
+    with (run / ".parallel.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"Another parallel run is using {run}") from error
+        yield Path(tempfile.mkdtemp(prefix="logs_", dir=run)), lock.fileno()
+
+
+def launch_stage(command, stage, device, options, logs, lock_fd):
+    path = logs / f"{stage}.log"
+    print(f"START {stage} device={device} log={path}", flush=True)
+    start = monotonic()
+    with path.open("w") as output:
+        # Keep the run locked if the launcher exits while a child is still writing.
+        status = subprocess.run(
+            [*command, "--device", str(device), *options],
+            check=False,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            pass_fds=(lock_fd,),
+        ).returncode
+    if status:
+        raise RuntimeError(f"{stage} on device {device} exited {status}. See {path}")
+    print(f"DONE {stage} elapsed_s={monotonic() - start:.1f}", flush=True)
+
+
+def distribute(devices, jobs, score):
+    def score_on_device(device, assigned):
+        for job in assigned:
+            score(device, job)
+
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        futures = [
+            pool.submit(score_on_device, device, jobs[i :: len(devices)])
+            for i, device in enumerate(devices[: len(jobs)])
+        ]
+        for future in futures:
+            future.result()
 
 
 def run_parallel(cli, args):
@@ -18,11 +62,7 @@ def run_parallel(cli, args):
         tempfile.mkdtemp(prefix="prefix_blocks_", dir=report.parent)
     )
     run = run.resolve(strict=True)
-    with (run / ".parallel.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            cli.error(f"Another parallel run is using {run}")
+    with experiment_logs(run) as (logs, lock_fd):
         devices = args.devices
         coordinator = devices[0]
         if args.resume_dir:
@@ -30,36 +70,11 @@ def run_parallel(cli, args):
             if saved_device in devices:
                 coordinator = saved_device
 
-        logs = Path(tempfile.mkdtemp(prefix="logs_", dir=run))
         print("RUN", run, "DEVICES", devices, "LOGS", logs, flush=True)
+        command = [sys.executable, "-u", str(BACKEND), "--suffix-report", str(report)]
 
         def launch(stage, device, options):
-            path = logs / f"{stage}.log"
-            print(f"START {stage} device={device} log={path}", flush=True)
-            cmd = [
-                sys.executable,
-                "-u",
-                str(BACKEND),
-                "--suffix-report",
-                str(report),
-                "--device",
-                str(device),
-                *options,
-            ]
-            with path.open("w") as output:
-                # Keep the run locked if the launcher exits while a child is still writing.
-                status = subprocess.run(
-                    cmd,
-                    check=False,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    pass_fds=(lock.fileno(),),
-                ).returncode
-            if status:
-                raise RuntimeError(
-                    f"{stage} on device {device} exited {status}. See {path}"
-                )
-            print("DONE", stage, flush=True)
+            launch_stage(command, stage, device, options, logs, lock_fd)
 
         prepare = [
             "--prepare-only",
@@ -74,22 +89,15 @@ def run_parallel(cli, args):
             c for c in sorted(cuts) if not (run / f"cut_L{c:02d}.json").is_file()
         ]
 
-        def score_on_device(device, assigned):
-            for cut in assigned:
-                launch(
-                    f"cut_L{cut:02d}_npu{device}",
-                    device,
-                    ["--resume-dir", str(run), "--score-cut", str(cut)],
-                )
+        def score(device, cut):
+            launch(
+                f"cut_L{cut:02d}_npu{device}",
+                device,
+                ["--resume-dir", str(run), "--score-cut", str(cut)],
+            )
 
         # Earlier cuts have longer suffixes. Start them first, one process per device.
-        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-            futures = [
-                pool.submit(score_on_device, device, pending[i :: len(devices)])
-                for i, device in enumerate(devices[: len(pending)])
-            ]
-            for future in futures:
-                future.result()
+        distribute(devices, pending, score)
         launch("merge", coordinator, ["--resume-dir", str(run), "--merge-only"])
         for line in (logs / "merge.log").read_text().splitlines():
             if line.startswith(("CUT ", "BLOCK ", "REPORT ")):
