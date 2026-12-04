@@ -154,6 +154,8 @@ def main():
     )
     if os.environ["SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8"] != prior["requant_block_fp8"]:
         raise ValueError("FP8 reference setting differs from the swap archive")
+    # A resumed boundary readout runs NPU ops before the first streamed layer.
+    import sgl_kernel_npu  # noqa: F401 - register bundled CANN vendors first
     import torch_npu
 
     dev = torch.device(f"npu:{args.device}")

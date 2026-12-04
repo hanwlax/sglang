@@ -105,6 +105,8 @@ def main():
             ):
                 raise ValueError(f"L37 {arm} pair at {pos} differs between reports")
     os.environ.setdefault("SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8", "0")
+    # A resumed boundary readout runs NPU ops before the first streamed layer.
+    import sgl_kernel_npu  # noqa: F401 - register bundled CANN vendors first
     import torch_npu
 
     dev = torch.device(f"npu:{args.device}")
