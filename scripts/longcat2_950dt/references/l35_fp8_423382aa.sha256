@@ -1,0 +1,8 @@
+# meituan-longcat/LongCat-2.0-FP8, ModelScope revision 423382aaf44dba73f72fc377e47191070dca5aa7
+# https://modelscope.cn/api/v1/models/meituan-longcat/LongCat-2.0-FP8/repo/files?Recursive=true&Revision=423382aaf44dba73f72fc377e47191070dca5aa7
+# Cross-checked with https://huggingface.co/api/models/meituan-longcat/LongCat-2.0-FP8/revision/d5f32b1aaee4682826d927ec25433da84b281fd0?blobs=true (shard SHA-256 and sizes).
+# Selected files for the L35 up weight and scale audit.
+340844d4959e28002a81946ce26e498f3d477b011eb9cf68ee18f0b351a5e390  config.json
+cc98aa2e5c3deef128510d1e37c2c3f29e09ea175ffa18321aaee0a83193c979  model.safetensors.index.json
+87758eb49dd1c0626f832f25b964853bab0664c11e8da56c64044d8aa4da3c28  model-00107-of-00141.safetensors
+a8fd49d0aea796fb7403ff94e30d01f00eb0dd7dc9f3816e44d48cd7b5f755a4  model-00108-of-00141.safetensors

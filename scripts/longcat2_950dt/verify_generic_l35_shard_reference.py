@@ -1,47 +1,15 @@
 """Check the L35 up tensors against offline, same-release FP8 provenance."""
 
-import hashlib
-import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from time import monotonic
 
+from checkpoint_checksums import read_sha256sums as _manifest
+from checkpoint_checksums import relative_shard_name as _relative
 from verify_generic_l35_branches import file_sha, read_json
 from verify_generic_l35_dense import digest
 from verify_generic_l35_up_tiles import compare_copy_operands
 from verify_generic_l35_weight_catalog import WeightCatalog
 from verify_generic_l35_weight_layout import TARGET
-
-
-def _relative(name):
-    path = PurePosixPath(name)
-    if not path.parts or path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"Expected a checkpoint-relative shard name: {name!r}")
-    return str(path)
-
-
-def _manifest(path):
-    data = path.read_bytes()
-    entries = {}
-    escapes = {"\\": "\\", "n": "\n", "r": "\r"}
-    for line_no, line in enumerate(data.decode("utf-8").splitlines(), start=1):
-        if not line or line.startswith("#"):
-            continue
-        entry = re.fullmatch(r"(\\?)([0-9a-fA-F]{64}) [ *](.+)", line)
-        if not entry:
-            raise ValueError(f"{path}:{line_no}: expected a GNU sha256sum record")
-        escaped, checksum, name = entry.groups()
-        if escaped:
-            try:
-                name = re.sub(r"\\(.)", lambda m: escapes[m[1]], name)
-            except KeyError as error:
-                raise ValueError(
-                    f"{path}:{line_no}: invalid filename escape"
-                ) from error
-        name = _relative(name)
-        checksum = checksum.lower()
-        if entries.setdefault(name, checksum) != checksum:
-            raise ValueError(f"{path}:{line_no}: conflicting digests for {name!r}")
-    return entries, {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def _file_id(path):
