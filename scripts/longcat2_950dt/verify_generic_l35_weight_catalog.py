@@ -36,6 +36,12 @@ class Projection:
         self.shape = tuple(reversed(weight.shape)) if down else tuple(weight.shape)
         self.metadata = metadata
 
+    def encoded_operands(self):
+        """Return the stored codes and multipliers for read-only inspection in [out, in] order."""
+        if self._down or self._mode not in {"block_fp8", "per_channel_int8"}:
+            raise ValueError("Expected a quantized, non-transposed projection")
+        return self._weight, self._scale
+
     def sample(self, rows, cols):
         """Decode only the selected Cartesian product. None selects the entire axis."""
         channels = _index(rows, self.shape[0])
