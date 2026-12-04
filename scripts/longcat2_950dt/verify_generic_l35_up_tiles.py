@@ -57,7 +57,12 @@ def by_code(groups):
 
 def compare_copy(up, fmt, archived, path):
     reader = WeightCatalog(path.resolve(strict=True), fmt)
-    other = reader.matrix(TARGET)
+    return compare_copy_operands(
+        up, fmt, archived, reader.matrix(TARGET), reader.metadata
+    )
+
+
+def compare_copy_operands(up, fmt, archived, other, checkpoint):
     if (
         other.shape != up.shape
         or other.metadata["effective_weight_scheme"]
@@ -77,7 +82,7 @@ def compare_copy(up, fmt, archived, path):
             }
         )
     return {
-        "checkpoint": reader.metadata,
+        "checkpoint": checkpoint,
         "summary": {
             "groups": len(rows),
             "code_groups_equal_in_place": sum(g["codes_equal_in_place"] for g in rows),
