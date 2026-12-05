@@ -15,6 +15,7 @@ from generic_l35_stream_worker import (
     archive_comparison,
     boundary_identity,
     read_boundary,
+    tensor_sha,
     validate_saved,
 )
 from verify_generic_l35_branches import file_sha, read_json
@@ -153,6 +154,60 @@ def check_shard(meta):
         raise ValueError("Verified release shard changed during the run")
 
 
+def save_layer_checkpoint(path, boundary, layer, hidden, warned):
+    # L37 is scored immediately. Keep the L36 checkpoint until the score is saved.
+    if layer == 37:
+        return
+    if (
+        not 0 <= layer <= 36
+        or hidden.shape != (boundary["length"], 8192)
+        or hidden.dtype != torch.bfloat16
+    ):
+        raise ValueError(f"Invalid output residual for checkpoint L{layer}")
+    cpu = hidden.detach().cpu().contiguous()
+    header = {
+        "identity": boundary,
+        "layer": layer,
+        "cpu_reference_warn": bool(warned),
+        "hidden_sha256": tensor_sha(cpu),
+    }
+    # One worker per exact prefix under the coordinator lock. A later writer
+    # can truncate an incomplete temp file left by SIGKILL.
+    tmp = path.with_suffix(".pt.tmp")
+    with tmp.open("wb") as stream:
+        torch.save(
+            {"header": header, "header_sha256": digest(header), "hidden": cpu}, stream
+        )
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+    print(f"CHECKPOINT L{layer:02d} position={boundary['length']} {path}", flush=True)
+
+
+def load_layer_checkpoint(path, boundary):
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    header, hidden = saved["header"], saved["hidden"]
+    layer = header["layer"]
+    if (
+        header["identity"] != boundary
+        or digest(header) != saved["header_sha256"]
+        or type(layer) is not int
+        or not 0 <= layer <= 36
+        or type(header["cpu_reference_warn"]) is not bool
+        or hidden.shape != (boundary["length"], 8192)
+        or hidden.dtype != torch.bfloat16
+        or tensor_sha(hidden) != header["hidden_sha256"]
+    ):
+        raise ValueError(
+            f"Layer checkpoint failed identity or tensor verification: {path}"
+        )
+    print(
+        f"RESUME L{layer:02d} -> L{layer + 1:02d} position={boundary['length']}",
+        flush=True,
+    )
+    return hidden, header["cpu_reference_warn"], layer + 1
+
+
 @torch.inference_mode()
 def worker(run, suffix, device):
     context = read_json(run / "meta.json")
@@ -177,16 +232,37 @@ def worker(run, suffix, device):
     if reset_peak is not None:
         reset_peak(npu)
     started = monotonic()
-    hidden, prefix_warn = None, False
-    if not suffix and "initial_boundary" in context:
-        boundary = context["initial_boundary"]
-        if boundary["identity"]["input_sha256"] != digest(prefix):
-            raise ValueError("Initial L34 cache belongs to a different prefix")
-        hidden, prefix_warn = read_boundary(
-            Path(boundary["path"]), boundary["identity"]
+    score_path = result_path(run, prefix)
+    checkpoint = score_path.with_suffix(".pt")
+    checkpoint_id = {
+        "format": "restored_fp8_layer_output_v1",
+        "context_sha256": digest(context),
+        "prefix_sha256": digest(prefix),
+        "length": len(prefix),
+    }
+    hidden, prefix_warn, first_layer = None, False, 0
+    if checkpoint.is_file():
+        hidden, prefix_warn, first_layer = load_layer_checkpoint(
+            checkpoint, checkpoint_id
         )
-    first_layer = 0 if hidden is None else 35
+    elif not suffix and "initial_boundary" in context:
+        initial = context["initial_boundary"]
+        if initial["identity"]["input_sha256"] != checkpoint_id["prefix_sha256"]:
+            raise ValueError("Initial L34 cache belongs to a different prefix")
+        hidden, prefix_warn = read_boundary(Path(initial["path"]), initial["identity"])
+        first_layer = 35
     scorer = LastRow(len(prefix), first_layer)
+
+    def checkpoint_layer(layer, residual, warned):
+        check_shard(context)
+        if scorer.executed != scorer.modules[: 2 * (layer + 1 - first_layer)]:
+            raise ValueError(
+                f"Could not verify both native FP8 projections through L{layer}"
+            )
+        save_layer_checkpoint(
+            checkpoint, checkpoint_id, layer, residual, prefix_warn or warned
+        )
+
     warn = run_streaming_38layer(
         Path(context["model"]),
         npu,
@@ -198,6 +274,7 @@ def worker(run, suffix, device):
         None,
         loop_replay=scorer,
         initial_hidden=hidden,
+        checkpoint_fp8_layer=checkpoint_layer,
     )
     if scorer.row is None:
         raise ValueError("No LM-head readout")
@@ -219,7 +296,8 @@ def worker(run, suffix, device):
         measure = getattr(torch.npu, api, None)
         if measure is not None:
             row[f"npu_allocator_peak_{label}_gib"] = round(measure(npu) / 2**30, 3)
-    save(run, result_path(run, prefix).name, row)
+    save(run, score_path.name, row)
+    checkpoint.unlink(missing_ok=True)
 
 
 def greedy_chain(candidate, eos, width, score_batch, read_score):

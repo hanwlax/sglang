@@ -251,12 +251,15 @@ def run_streaming_38layer(
     record_residual_stage=None,
     resume_after=None,
     attn0_topk=None,
+    checkpoint_fp8_layer=None,
 ) -> int:
     """For a single-layer residual replay, emit (stage, hidden, optional attn0 indices).
 
     The callback receives live full-sequence device tensors. Resume from a CPU
     residual after attn0 or dense0 with the matching attention indices. Stop
     immediately after the attn1 residual, before either remaining merge term.
+    checkpoint_fp8_layer receives the completed FP8 layer number, its full
+    output, and the cumulative reference warning flag for this invocation.
     """
     import sgl_kernel_npu  # noqa: F401
     import torch_npu
@@ -863,6 +866,8 @@ def run_streaming_38layer(
         )
         ok_layer = worst_sim < 0.03 and (rec["attn0"]["idx_overlap"] or 1.0) >= 0.95 and rec["attn0"]["idx_missing_local"] == 0
         any_warn |= not ok_layer
+        if checkpoint_fp8_layer is not None:
+            checkpoint_fp8_layer(lid, hidden_d, any_warn)
         print(
             f"  [{'PASS' if ok_layer else 'WARN'}] L{lid:02d} ({rec['elapsed_s']:5.1f}s) | "
             f"a0={rec['attn0']['sim_fp8_rel']:.4f}(idx={rec['attn0']['idx_overlap']:.3f}) "
