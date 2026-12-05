@@ -6,8 +6,10 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from time import monotonic
 
@@ -24,22 +26,78 @@ def experiment_logs(run):
         yield Path(tempfile.mkdtemp(prefix="logs_", dir=run)), lock.fileno()
 
 
-def launch_stage(command, stage, device, options, logs, lock_fd):
+def follow_stage(process, path, stage, device):
+    """Follow the log without making a worker depend on its parent's stdout pipe."""
+    recent = deque(maxlen=12)
+    prefix = f"[{stage} device={device}]"
+    pending = ""
+    with path.open(errors="replace") as log:
+        while True:
+            status = process.poll()
+            for line in log:
+                pending += line
+                if not pending.endswith("\n"):
+                    continue
+                line = pending.rstrip()
+                pending = ""
+                recent.append(line)
+                text = line.lstrip()
+                if text.startswith("CHECKPOINT "):
+                    # The full checkpoint path remains in the per-worker log.
+                    text = " ".join(text.split(maxsplit=3)[:3])
+                elif not text.startswith(
+                    (
+                        "[STREAM",
+                        "[INIT]",
+                        "[RESTORE]",
+                        "[PASS]",
+                        "[WARN]",
+                        "RESUME ",
+                        "REUSE_",
+                    )
+                ):
+                    continue
+                print(f"{prefix} {text}", flush=True)
+            if status is not None:
+                if status:
+                    if pending:
+                        recent.append(pending)
+                    tail = "\n".join(recent)
+                    print(
+                        f"FAILED {stage} device={device} exit={status} log={path}\n{tail}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return status
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def launch_stage(command, stage, device, options, logs, lock_fd, *, live=False):
     path = logs / f"{stage}.log"
     print(f"START {stage} device={device} log={path}", flush=True)
     start = monotonic()
     with path.open("w") as output:
         # Keep the run locked if the launcher exits while a child is still writing.
-        status = subprocess.run(
-            [*command, "--device", str(device), *options],
-            check=False,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            pass_fds=(lock_fd,),
-        ).returncode
+        args = [*command, "--device", str(device), *options]
+        streams = {
+            "stdout": output,
+            "stderr": subprocess.STDOUT,
+            "pass_fds": (lock_fd,),
+        }
+        if live:
+            with subprocess.Popen(args, **streams) as process:
+                status = follow_stage(process, path, stage, device)
+        else:
+            status = subprocess.run(args, check=False, **streams).returncode
     if status:
         raise RuntimeError(f"{stage} on device {device} exited {status}. See {path}")
     print(f"DONE {stage} elapsed_s={monotonic() - start:.1f}", flush=True)
+
+
+launch_live_stage = partial(launch_stage, live=True)
 
 
 def distribute(devices, jobs, score):

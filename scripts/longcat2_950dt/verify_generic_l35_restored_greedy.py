@@ -24,7 +24,8 @@ from verify_generic_l35_local_decode import pair_results, read_arms
 from verify_generic_l35_published_up import REFERENCE
 from verify_generic_l35_restored_shard import INDEX, current_version
 from verify_generic_o_proj_38l import HISTORY_SHA, digest, load_history, save
-from verify_generic_prefix_parallel import distribute, experiment_logs, launch_stage
+from verify_generic_prefix_parallel import distribute, experiment_logs
+from verify_generic_prefix_parallel import launch_live_stage as launch_stage
 
 START, LIMIT = 9507, 4
 ARM = "restored_108"
@@ -149,6 +150,76 @@ def result_path(run, prefix):
     return run / f"position_{len(prefix)}_{digest(prefix)}.json"
 
 
+def verify_resume_inputs(saved, current, ids, *, announce=False):
+    """Check a fresh preflight against the immutable identity of existing artifacts."""
+    changed = sorted(
+        k
+        for k in saved.keys() | current.keys()
+        if k not in saved or k not in current or saved[k] != current[k]
+    )
+    if not changed:
+        return
+    # prepare() has already verified the file contents at each current path.
+    # Retain the original metadata and its digest even if a verified file moved.
+    allowed = set()
+    for path, fingerprint in (
+        ("restored_report", "restored_sha256"),
+        ("baseline_dir", "baseline_sha256"),
+        ("positions", "prefix_sha256"),
+        ("shard", "shard_sha256"),
+    ):
+        if (
+            path in saved
+            and path in current
+            and saved.get(fingerprint) == current[fingerprint]
+        ):
+            allowed.add(path)
+    if "model" in changed and saved.get("model"):
+        # Equal shard 108 bytes alone cannot vouch for the rest of the checkpoint.
+        try:
+            if Path(saved["model"]).samefile(current["model"]):
+                allowed.add("model")
+        except OSError:
+            pass
+    if "shard_version" in changed:
+        old_version = saved.get("shard_version")
+        if (
+            isinstance(old_version, list)
+            and len(old_version) == 5
+            and old_version[2] == current["shard_version"][2]
+            and saved.get("shard_sha256") == current["shard_sha256"]
+        ):
+            allowed.add("shard_version")
+    if "initial_boundary" in changed:
+        meta = read_json(Path(current["restored_report"]), current["restored_sha256"])[
+            "meta"
+        ]
+        expected = boundary_identity(meta, meta["prior_sha256"], ids[:START])
+        if all(
+            "initial_boundary" not in c
+            or c["initial_boundary"].get("identity") == expected
+            for c in (saved, current)
+        ):
+            allowed.add("initial_boundary")
+    conflicts = [k for k in changed if k not in allowed]
+    if conflicts:
+        details = {
+            k: {
+                "saved": saved.get(k, "<missing>"),
+                "current": current.get(k, "<missing>"),
+            }
+            for k in conflicts
+        }
+        raise ValueError(
+            f"RESUME_MISMATCH {json.dumps(details)}. "
+            "Use the original inputs in this run directory or select a new --run-dir."
+        )
+    if announce:
+        print(
+            "RESUME_VERIFIED", "runtime fields changed:", ", ".join(changed), flush=True
+        )
+
+
 def check_shard(meta):
     if list(identity(Path(meta["shard"]).stat())) != meta["shard_version"]:
         raise ValueError("Verified release shard changed during the run")
@@ -209,9 +280,12 @@ def load_layer_checkpoint(path, boundary):
 
 
 @torch.inference_mode()
-def worker(run, suffix, device):
-    context = read_json(run / "meta.json")
+def worker(run, suffix, device, runtime_context=None):
+    saved = read_json(run / "meta.json")
+    context = read_json(runtime_context) if runtime_context else saved
     ids, _ = load_history(Path(context["positions"]))
+    verify_resume_inputs(saved, context, ids)
+    cache_digest = digest(saved)
     prefix = ids[:START] + suffix
     if len(suffix) >= LIMIT or digest(ids[:START]) != context["prefix_sha256"]:
         raise ValueError("Unexpected worker prefix")
@@ -236,7 +310,7 @@ def worker(run, suffix, device):
     checkpoint = score_path.with_suffix(".pt")
     checkpoint_id = {
         "format": "restored_fp8_layer_output_v1",
-        "context_sha256": digest(context),
+        "context_sha256": cache_digest,
         "prefix_sha256": digest(prefix),
         "length": len(prefix),
     }
@@ -283,7 +357,7 @@ def worker(run, suffix, device):
         **scorer.row,
         "target_position": len(prefix),
         "prefix_sha256": digest(prefix),
-        "context_sha256": digest(context),
+        "context_sha256": cache_digest,
         "device": device,
         "cpu_reference_warn": bool(warn or prefix_warn),
         "first_layer": first_layer,
@@ -322,16 +396,26 @@ def greedy_chain(candidate, eos, width, score_batch, read_score):
 
 def run(args):
     started = monotonic()
-    report = args.restored_report.resolve(strict=True)
-    context, ids, fixed, baseline = prepare(report, args.source_dir)
+    report = args.restored_report.resolve(strict=True) if args.restored_report else None
     directory = (args.run_dir or report.parent / "restored_greedy_4").resolve()
+    metadata = directory / "meta.json"
+    if not report and not metadata.is_file():
+        raise ValueError(
+            f"No saved run at {metadata}; supply --restored-report to start a new run"
+        )
     directory.mkdir(parents=True, exist_ok=True)
-    eos = context["eos_token_ids"]
     with experiment_logs(directory) as (logs, lock):
-        metadata = directory / "meta.json"
-        if metadata.exists() and read_json(metadata) != context:
-            raise ValueError(f"Run directory belongs to different inputs: {directory}")
-        save(directory, metadata.name, context)
+        saved = read_json(metadata) if metadata.exists() else None
+        report = report or Path(saved["restored_report"]).resolve(strict=True)
+        source = args.source_dir or (Path(saved["baseline_dir"]) if saved else None)
+        print("PREFLIGHT", directory, "REPORT", report, flush=True)
+        context, ids, fixed, baseline = prepare(report, source)
+        eos = context["eos_token_ids"]
+        if saved is None:
+            saved = context
+            save(directory, metadata.name, saved)
+        verify_resume_inputs(saved, context, ids, announce=True)
+        cache_digest = digest(saved)
         print("RUN", directory, "DEVICES", args.devices, "LOGS", logs, flush=True)
         cmd = [
             sys.executable,
@@ -340,6 +424,9 @@ def run(args):
             "--run-dir",
             str(directory),
         ]
+        if saved != context:
+            save(logs, "worker_context.json", context)
+            cmd.extend(["--runtime-context", str(logs / "worker_context.json")])
 
         def read_score(suffix):
             prefix = ids[:START] + suffix
@@ -348,8 +435,10 @@ def run(args):
                 row["prefix_sha256"],
                 row["context_sha256"],
                 row["target_position"],
-            ) != (digest(prefix), digest(context), len(prefix)):
-                raise ValueError("Cached score belongs to a different model or prefix")
+            ) != (digest(prefix), cache_digest, len(prefix)):
+                raise ValueError(
+                    f"Cached score identity mismatch: {result_path(directory, prefix)}"
+                )
             row["archive"] = archive_comparison(ids, fixed, prefix, row)
             return row
 
@@ -357,6 +446,7 @@ def run(args):
             prefix = ids[:START] + suffix
             if result_path(directory, prefix).exists():
                 read_score(suffix)
+                print("REUSE_SCORE", f"position={len(prefix)}", flush=True)
                 return
             label = f"p{len(prefix)}_{digest(prefix)[:12]}"
             launch_stage(
@@ -377,6 +467,7 @@ def run(args):
                 "start": START,
                 "max_new_tokens": LIMIT,
                 **context,
+                "cache_context_sha256": cache_digest,
             },
             "output_ids": output,
             "steps": steps,
@@ -432,22 +523,27 @@ def main():
     )
     cli.add_argument("--devices", type=int, nargs="+", default=[4, 5, 6, 7])
     cli.add_argument(
-        "--run-dir", type=Path, help="Reuse validated exact-prefix results"
+        "--run-dir",
+        type=Path,
+        help="Reuse saved results and original inputs from this run directory",
     )
+    cli.add_argument("--runtime-context", type=Path, help=argparse.SUPPRESS)
     cli.add_argument("--score-suffix", type=int, nargs="*", help=argparse.SUPPRESS)
     cli.add_argument("--device", type=int, help=argparse.SUPPRESS)
     args = cli.parse_args()
     if args.score_suffix is not None:
         if args.run_dir is None or args.device is None or args.device < 0:
             cli.error("Worker requires --run-dir and --device")
-        worker(args.run_dir, args.score_suffix, args.device)
+        worker(args.run_dir, args.score_suffix, args.device, args.runtime_context)
     else:
         if (
-            not args.restored_report
+            not (args.restored_report or args.run_dir)
             or min(args.devices) < 0
             or len(set(args.devices)) != len(args.devices)
         ):
-            cli.error("Supply --restored-report and distinct nonnegative device IDs")
+            cli.error(
+                "Supply --restored-report or --run-dir and distinct nonnegative device IDs"
+            )
         run(args)
 
 
