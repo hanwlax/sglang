@@ -146,11 +146,8 @@ class LastRow(LoopReplay):
         }
 
 
-def initial_boundary(out, meta, replay_sha, device, ids):
-    """Compute L00..L34 once at the actual request shape and share it across arms."""
-    from verify_38layer_stream import run_streaming_38layer
-
-    common = {
+def boundary_identity(meta, replay_sha, ids):
+    return {
         "basis": "fresh_exact_prefix_through_L34_v1",
         "model": meta["archived_model"],
         "replay_sha256": replay_sha,
@@ -159,23 +156,34 @@ def initial_boundary(out, meta, replay_sha, device, ids):
         "requant_block_fp8": meta["requant_block_fp8"],
         "expert_chunk": meta["expert_chunk"],
     }
+
+
+def read_boundary(path, common):
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    h = saved["hidden"]
+    if (
+        common != saved["identity"]
+        or h.dtype != torch.bfloat16
+        or tuple(h.shape) != (common["length"], 8192)
+        or tensor_sha(h) != saved["sha256"]
+    ):
+        raise ValueError(f"Invalid shared L34 boundary: {path}")
+    print("REUSE_EXACT_PREFIX_L34", common["length"], path, flush=True)
+    return h, saved["cpu_reference_warn"]
+
+
+def initial_boundary(out, meta, replay_sha, device, ids):
+    """Compute L00..L34 once at the actual request shape and share it across arms."""
+    from verify_38layer_stream import run_streaming_38layer
+
+    common = boundary_identity(meta, replay_sha, ids)
     directory = out / ("L34_" + digest(common))
     directory.mkdir(exist_ok=True)
     path = directory / "boundary.pt"
     with (directory / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if path.exists():
-            saved = torch.load(path, map_location="cpu", weights_only=True)
-            h = saved["hidden"]
-            if (
-                common != saved["identity"]
-                or h.dtype != torch.bfloat16
-                or tuple(h.shape) != (len(ids), 8192)
-                or tensor_sha(h) != saved["sha256"]
-            ):
-                raise ValueError(f"Invalid shared L34 boundary: {path}")
-            print("REUSE_EXACT_PREFIX_L34", len(ids), path, flush=True)
-            return h, saved["cpu_reference_warn"]
+            return read_boundary(path, common)
         hidden = None
 
         def last(layer, values):

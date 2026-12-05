@@ -1,0 +1,377 @@
+"""Test four greedy decisions from GPQA #71 position 9507 with release shard 108."""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from time import monotonic
+
+import torch
+from audit_longcat_fp8_shards import MANIFEST, identity
+from checkpoint_checksums import read_sha256sums
+from generic_l35_stream_worker import (
+    LastRow,
+    archive_comparison,
+    boundary_identity,
+    read_boundary,
+    validate_saved,
+)
+from verify_generic_l35_branches import file_sha, read_json
+from verify_generic_l35_free_decode import run_stats
+from verify_generic_l35_local_decode import pair_results, read_arms
+from verify_generic_l35_published_up import REFERENCE
+from verify_generic_l35_restored_shard import INDEX, current_version
+from verify_generic_o_proj_38l import HISTORY_SHA, digest, load_history, save
+from verify_generic_prefix_parallel import distribute, experiment_logs, launch_stage
+
+START, LIMIT = 9507, 4
+ARM = "restored_108"
+
+
+def score_rows(arm, history):
+    rows = arm["scores"]
+    if len(rows) != 96 or any(
+        (row["target_position"], row["target_id"], row["logit_row"])
+        != (pos, history[pos], pos - 1)
+        for pos, row in enumerate(rows, 9442)
+    ):
+        raise ValueError("Fixed-history rows differ from the archived tokens")
+    return {row["target_position"]: row for row in rows}
+
+
+def prepare(report_path, source):
+    restored = read_json(report_path)
+    meta = restored["meta"]
+    ref = read_json(REFERENCE)
+    prior_path = Path(meta["prior_report"])
+    prior = read_json(prior_path, meta["prior_sha256"])
+    diff = read_json(Path(meta["diff_report"]), meta["diff_sha256"])
+    model = Path(meta["model_dirs"][ARM])
+    shard = model / meta["shard_name"]
+    if (
+        not shard.samefile(diff["release"]["path"])
+        or meta["shard_name"] != ref["shard_name"]
+        or meta["shard_sha256"][ARM] != ref["shard_sha256"]
+        or meta["reference_revision"] != ref["revision"]
+        or meta["history_sha256"] != HISTORY_SHA
+        or meta["weight_sha256"]["published_up"] != ref["tensor_sha256"]
+        or any(prior["meta"][k] != v for k, v in meta.items() if k in prior["meta"])
+        or restored["arms"]["up_only"]["scores"]
+        != prior["arms"]["published_up"]["scores"]
+    ):
+        raise ValueError(
+            "Shard, model, history or up-only control differs from the restored replay"
+        )
+    version = current_version(diff["release"], ref["shard_sha256"])
+    expected, _ = read_sha256sums(MANIFEST)
+    config = read_json(model / "config.json", expected["config.json"])
+    index = read_json(model / INDEX, expected[INDEX])["weight_map"]
+    if index.get(ref["tensor_key"]) != shard.name:
+        raise ValueError("Weight index points outside verified release shard")
+    gen_path = model / "generation_config.json"
+    eos = read_json(gen_path).get("eos_token_id") if gen_path.exists() else None
+    eos = config["eos_token_id"] if eos is None else eos
+    eos = [eos] if type(eos) is int else eos
+    if not eos or any(
+        type(i) is not int or not 0 <= i < config["vocab_size"] for i in eos
+    ):
+        raise ValueError("Invalid EOS token configuration")
+    ids, _ = load_history(Path(meta["positions"]))
+    source = (source or prior_path.parent / "local_greedy_4").resolve(strict=True)
+    old = read_arms(source, START)
+    summary = pair_results(START, old, LIMIT, meta["prior_sha256"])
+    baseline_report = source / f"local_greedy_{START}_comparison.json"
+    if baseline_report.exists():
+        paired = read_json(baseline_report)
+        if (
+            paired["replay_sha256"] != meta["prior_sha256"]
+            or paired["pairs"][str(START)] != summary
+        ):
+            raise ValueError(
+                "Saved greedy comparison disagrees with the per-arm results"
+            )
+    for arm, result in old.items():
+        p = result["protocol"]
+        expected_model = (
+            Path(prior["meta"]["archived_model"])
+            if arm == "archived_fp8"
+            else prior_path.parent / "model"
+        )
+        if (
+            Path(p["model"]) != expected_model
+            or p["version"] != "single_node_full_prefix_greedy_v1"
+            or p["history_sha256"] != HISTORY_SHA
+            or p["prefix_sha256"] != digest(ids[:START])
+            or p["expert_chunk"] != meta["expert_chunk"]
+            or p["requant_block_fp8"] != meta["requant_block_fp8"]
+            or p["eos_token_ids"] != sorted(set(eos))
+        ):
+            raise ValueError(f"Greedy settings differ from the restored run: {arm}")
+        validate_saved(result, ids, score_rows(prior["arms"][arm], ids), eos)
+    context = {
+        "restored_report": str(report_path),
+        "restored_sha256": file_sha(report_path),
+        "baseline_dir": str(source),
+        "baseline_sha256": {a: file_sha(source / f"{a}_{START}.json") for a in old},
+        "model": str(model),
+        "shard": str(shard),
+        "shard_version": version,
+        "shard_sha256": ref["shard_sha256"],
+        "expert_chunk": meta["expert_chunk"],
+        "requant_block_fp8": meta["requant_block_fp8"],
+        "eos_token_ids": sorted(set(eos)),
+        "positions": meta["positions"],
+        "prefix_sha256": digest(ids[:START]),
+    }
+    # A reused, unpadded L34 state is valid only on the identical first history
+    # and when every extra shard change is downstream of that boundary.
+    late_only = diff["changed_tensors"] and all(
+        k.startswith(("model.layers.35.", "model.layers.36.", "model.layers.37."))
+        for k in diff["changed_tensors"]
+    )
+    common = boundary_identity(meta, meta["prior_sha256"], ids[:START])
+    dirs = [source]
+    shorter = old["published_up"].get("extended_from")
+    if shorter:
+        dirs.append(Path(shorter["path"]).parent)
+    if late_only:
+        for run_dir in dirs:
+            cache = run_dir / ("L34_" + digest(common)) / "boundary.pt"
+            if cache.is_file():
+                context["initial_boundary"] = {"path": str(cache), "identity": common}
+                break
+    return context, ids, score_rows(restored["arms"][ARM], ids), summary
+
+
+def result_path(run, prefix):
+    return run / f"position_{len(prefix)}_{digest(prefix)}.json"
+
+
+def check_shard(meta):
+    if list(identity(Path(meta["shard"]).stat())) != meta["shard_version"]:
+        raise ValueError("Verified release shard changed during the run")
+
+
+@torch.inference_mode()
+def worker(run, suffix, device):
+    context = read_json(run / "meta.json")
+    ids, _ = load_history(Path(context["positions"]))
+    prefix = ids[:START] + suffix
+    if len(suffix) >= LIMIT or digest(ids[:START]) != context["prefix_sha256"]:
+        raise ValueError("Unexpected worker prefix")
+    check_shard(context)
+    env = "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8"
+    if (
+        os.environ.setdefault(env, context["requant_block_fp8"])
+        != context["requant_block_fp8"]
+    ):
+        raise ValueError("FP8 requant setting differs from the archived run")
+    import sgl_kernel_npu  # noqa: F401 - register ops before NPU initialization
+    import torch_npu  # noqa: F401
+    from verify_38layer_stream import run_streaming_38layer
+
+    npu = torch.device(f"npu:{device}")
+    torch.npu.set_device(npu)
+    reset_peak = getattr(torch.npu, "reset_peak_memory_stats", None)
+    if reset_peak is not None:
+        reset_peak(npu)
+    started = monotonic()
+    hidden, prefix_warn = None, False
+    if not suffix and "initial_boundary" in context:
+        boundary = context["initial_boundary"]
+        if boundary["identity"]["input_sha256"] != digest(prefix):
+            raise ValueError("Initial L34 cache belongs to a different prefix")
+        hidden, prefix_warn = read_boundary(
+            Path(boundary["path"]), boundary["identity"]
+        )
+    first_layer = 0 if hidden is None else 35
+    scorer = LastRow(len(prefix), first_layer)
+    warn = run_streaming_38layer(
+        Path(context["model"]),
+        npu,
+        torch.tensor(prefix, dtype=torch.int32),
+        first_layer,
+        38,
+        1,
+        context["expert_chunk"],
+        None,
+        loop_replay=scorer,
+        initial_hidden=hidden,
+    )
+    if scorer.row is None:
+        raise ValueError("No LM-head readout")
+    check_shard(context)
+    row = {
+        **scorer.row,
+        "target_position": len(prefix),
+        "prefix_sha256": digest(prefix),
+        "context_sha256": digest(context),
+        "device": device,
+        "cpu_reference_warn": bool(warn or prefix_warn),
+        "first_layer": first_layer,
+        "elapsed_s": round(monotonic() - started, 1),
+    }
+    for label, api in (
+        ("allocated", "max_memory_allocated"),
+        ("reserved", "max_memory_reserved"),
+    ):
+        measure = getattr(torch.npu, api, None)
+        if measure is not None:
+            row[f"npu_allocator_peak_{label}_gib"] = round(measure(npu) / 2**30, 3)
+    save(run, result_path(run, prefix).name, row)
+
+
+def greedy_chain(candidate, eos, width, score_batch, read_score):
+    """Only accept a result whose entire input follows the verified greedy history."""
+    output, steps = [], []
+    while len(output) < LIMIT and (not output or output[-1] not in eos):
+        batch = [output.copy()]
+        if output == candidate[: len(output)]:
+            stop = min(LIMIT, len(candidate), len(output) + width)
+            batch.extend(candidate[:i] for i in range(len(output) + 1, stop))
+        score_batch(batch)
+        for suffix in batch:
+            if suffix != output:
+                break
+            row = read_score(suffix)
+            output.append(row["token_id"])
+            steps.append(row)
+            if output[-1] in eos:
+                break
+    return output, steps
+
+
+def run(args):
+    started = monotonic()
+    report = args.restored_report.resolve(strict=True)
+    context, ids, fixed, baseline = prepare(report, args.source_dir)
+    directory = (args.run_dir or report.parent / "restored_greedy_4").resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    eos = context["eos_token_ids"]
+    with experiment_logs(directory) as (logs, lock):
+        metadata = directory / "meta.json"
+        if metadata.exists() and read_json(metadata) != context:
+            raise ValueError(f"Run directory belongs to different inputs: {directory}")
+        save(directory, metadata.name, context)
+        print("RUN", directory, "DEVICES", args.devices, "LOGS", logs, flush=True)
+        cmd = [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--run-dir",
+            str(directory),
+        ]
+
+        def read_score(suffix):
+            prefix = ids[:START] + suffix
+            row = read_json(result_path(directory, prefix))
+            if (
+                row["prefix_sha256"],
+                row["context_sha256"],
+                row["target_position"],
+            ) != (digest(prefix), digest(context), len(prefix)):
+                raise ValueError("Cached score belongs to a different model or prefix")
+            row["archive"] = archive_comparison(ids, fixed, prefix, row)
+            return row
+
+        def launch(device, suffix):
+            prefix = ids[:START] + suffix
+            if result_path(directory, prefix).exists():
+                read_score(suffix)
+                return
+            label = f"p{len(prefix)}_{digest(prefix)[:12]}"
+            launch_stage(
+                cmd, label, device, ["--score-suffix", *map(str, suffix)], logs, lock
+            )
+
+        output, steps = greedy_chain(
+            baseline["published_up"]["output_ids"],
+            eos,
+            len(args.devices),
+            lambda jobs: distribute(args.devices, jobs, launch),
+            read_score,
+        )
+        stop = "eos" if output[-1] in eos else "length"
+        fresh = {
+            "protocol": {
+                "arm": ARM,
+                "start": START,
+                "max_new_tokens": LIMIT,
+                **context,
+            },
+            "output_ids": output,
+            "steps": steps,
+            "finish": stop,
+            **run_stats(ids[:START], output, stop),
+        }
+        validate_saved(fresh, ids, fixed, eos)
+        check_shard(context)
+        source = Path(context["baseline_dir"])
+        if file_sha(report) != context["restored_sha256"] or any(
+            file_sha(source / f"{arm}_{START}.json") != checksum
+            for arm, checksum in context["baseline_sha256"].items()
+        ):
+            raise ValueError("Source reports changed during the run")
+        for row in steps:
+            print(
+                "RESTORED_GREEDY_STEP",
+                row["target_position"],
+                json.dumps(row),
+                flush=True,
+            )
+        comparison = {}
+        for arm in ("archived_fp8", "published_up"):
+            old = baseline[arm]["output_ids"]
+            first = next(
+                (START + i for i, (x, y) in enumerate(zip(old, output)) if x != y), None
+            )
+            comparison[arm] = {**baseline[arm], "first_divergence_from_restored": first}
+        elapsed = round(monotonic() - started, 1)
+        save(
+            directory,
+            "comparison.json",
+            {ARM: fresh, "baselines": comparison, "elapsed_s": elapsed},
+        )
+        print(
+            "RESTORED_GREEDY",
+            json.dumps(
+                {a: r["output_ids"] for a, r in {ARM: fresh, **comparison}.items()}
+            ),
+        )
+        print("REPORT", directory / "comparison.json", "elapsed_s", elapsed, flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "--restored-report", type=Path, help="restored_108_*/comparison.json"
+    )
+    cli.add_argument(
+        "--source-dir",
+        type=Path,
+        help="Completed local_greedy_4 directory (auto-detected)",
+    )
+    cli.add_argument("--devices", type=int, nargs="+", default=[4, 5, 6, 7])
+    cli.add_argument(
+        "--run-dir", type=Path, help="Reuse validated exact-prefix results"
+    )
+    cli.add_argument("--score-suffix", type=int, nargs="*", help=argparse.SUPPRESS)
+    cli.add_argument("--device", type=int, help=argparse.SUPPRESS)
+    args = cli.parse_args()
+    if args.score_suffix is not None:
+        if args.run_dir is None or args.device is None or args.device < 0:
+            cli.error("Worker requires --run-dir and --device")
+        worker(args.run_dir, args.score_suffix, args.device)
+    else:
+        if (
+            not args.restored_report
+            or min(args.devices) < 0
+            or len(set(args.devices)) != len(args.devices)
+        ):
+            cli.error("Supply --restored-report and distinct nonnegative device IDs")
+        run(args)
+
+
+if __name__ == "__main__":
+    main()
