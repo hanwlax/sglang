@@ -9,9 +9,43 @@ from pathlib import Path
 from time import monotonic
 
 from audit_longcat_fp8_shards import identity
-from checkpoint_paths import checkpoint_path
+from checkpoint_paths import WEIGHTS_ROOT, checkpoint_path
+from prepare_generic_l35_serving_view import MANIFEST
 from verify_generic_l35_duplicate_bytes import _header
 from verify_generic_l35_published_up import CHUNK, REFERENCE
+
+
+def find_view(root, replay_name):
+    if not replay_name or Path(replay_name).name != replay_name:
+        raise ValueError("--find-view-for expects the replay directory name")
+    if not root.is_dir():
+        raise ValueError(f"Search directory does not exist: {root}")
+    matches = set()
+    errors = []
+    for directory, _, files in os.walk(root, onerror=errors.append):
+        if MANIFEST not in files:
+            continue
+        path = Path(directory) / MANIFEST
+        try:
+            manifest = json.loads(path.read_bytes())
+            report = Path(manifest["replay_report"])
+            if report.name == "comparison.json" and report.parent.name == replay_name:
+                matches.add(path.resolve(strict=True))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"{path}: {exc}")
+    if len(matches) == 1:
+        return matches.pop()
+    if matches:
+        paths = "\n".join(map(str, sorted(matches)))
+        raise ValueError(
+            f"Multiple matching manifests; choose one with --view-manifest:\n{paths}"
+        )
+    detail = f" First search error: {errors[0]}" if errors else ""
+    raise ValueError(
+        f"No {MANIFEST} for {replay_name} under {root}. "
+        "Check the original prepare_generic_l35_serving_view.py REPORT or "
+        f"search the old --output location with --search-root.{detail}"
+    )
 
 
 def scan(path, expected_sha, ref):
@@ -75,6 +109,8 @@ def compare(manifest_path, reference):
         raise ValueError("Serving view manifest disagrees with the pinned release")
 
     view_path = Path(manifest["published_model"]) / name
+    if not view_path.exists() and (manifest_path.parent / name).is_file():
+        view_path = manifest_path.parent / name
     release_path = checkpoint_path(manifest["archived_model"]) / name
     if view_path.samefile(release_path):
         raise ValueError(
@@ -134,12 +170,31 @@ def compare(manifest_path, reference):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--view-manifest", type=Path, required=True)
+    source = cli.add_mutually_exclusive_group(required=True)
+    source.add_argument("--view-manifest", type=Path)
+    source.add_argument(
+        "--find-view-for",
+        metavar="REPLAY_DIR_NAME",
+        help="Find the saved view by its recorded replay report",
+    )
+    cli.add_argument(
+        "--search-root",
+        type=Path,
+        default=WEIGHTS_ROOT.parent,
+        help="Directory to search for manifests (default: %(default)s)",
+    )
     args = cli.parse_args()
     started = monotonic()
-    report = compare(
-        args.view_manifest.resolve(strict=True), json.loads(REFERENCE.read_bytes())
-    )
+    manifest_path = args.view_manifest
+    if manifest_path is None:
+        print("SEARCH", args.search_root, args.find_view_for, flush=True)
+        try:
+            manifest_path = find_view(args.search_root, args.find_view_for)
+        except ValueError as exc:
+            cli.error(str(exc))
+    manifest_path = manifest_path.resolve(strict=True)
+    print("VIEW_MANIFEST", manifest_path, flush=True)
+    report = compare(manifest_path, json.loads(REFERENCE.read_bytes()))
     view_dir = Path(report["view"]["path"]).parent.resolve()
     parent = view_dir.parent
     if parent.is_relative_to(Path(report["release"]["path"]).parent.resolve()):
