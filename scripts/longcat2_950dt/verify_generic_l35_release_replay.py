@@ -26,10 +26,6 @@ INDEX = "model.safetensors.index.json"
 ARMS = ("archived_fp8", "published_up")
 
 
-class FinalThreeLayers(LastLayer):
-    modules = MODULES[-6:]
-
-
 def make_view(model, view, raw, ref):
     """Give the native reader an index with just the up tensor redirected."""
     index = read_json(model / INDEX)
@@ -134,20 +130,18 @@ def prepare(report, run, source):
 
 
 @torch.no_grad()
-def score(run, arm, device_id):
-    meta = read_json(run / "meta.json")
+def score_model(meta, model, expected_weight_sha, device_id, start_layer):
     ids, marks = load_history(Path(meta["positions"]))
-    model = Path(meta["archived_model"]) if arm == "archived_fp8" else run / "model"
     reader = SafetensorsReader(model)
     key = meta["tensor_key"]
     weight, scale = reader.get_raw(key), reader.get_raw(key + "_scale_inv")
     if (
         weight.dtype != torch.float8_e4m3fn
         or list(weight.shape) != meta["target_shape"]
-        or digest(weight) != meta["weight_sha256"][arm]
+        or digest(weight) != expected_weight_sha
         or digest(scale) != meta["scale_sha256"]
     ):
-        raise ValueError(f"{arm} native reader returned different operands")
+        raise ValueError(f"{model} native reader returned different operands")
     del reader, weight, scale
     setting = os.environ.setdefault(
         "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8", meta["requant_block_fp8"]
@@ -159,15 +153,20 @@ def score(run, arm, device_id):
 
     device = torch.device(f"npu:{device_id}")
     torch.npu.set_device(device)
-    replay = FinalThreeLayers("fp8", ids, marks)
-    hidden = load_tensor(Path(meta["l34_boundary"]))
-    if hidden.dtype != torch.bfloat16 or hidden.shape != (len(ids), 8192):
-        raise ValueError("Expected the full-sequence L34 BF16 residual")
+    replay = LastLayer("fp8", ids, marks)
+    replay.modules = MODULES[2 * start_layer :]
+    hidden = None
+    if start_layer == 35:
+        hidden = load_tensor(Path(meta["l34_boundary"]))
+        if hidden.dtype != torch.bfloat16 or hidden.shape != (len(ids), 8192):
+            raise ValueError("Expected the full-sequence L34 BF16 residual")
+    elif start_layer != 0:
+        raise ValueError("Expected a full replay or a verified L34 boundary")
     status = run_streaming_38layer(
         model,
         device,
         torch.tensor(ids, dtype=torch.int32),
-        35,
+        start_layer,
         38,
         1,
         meta["expert_chunk"],
@@ -176,18 +175,33 @@ def score(run, arm, device_id):
         loop_replay=replay,
     )
     focus = focus_rows(replay.fixed, replay.scores, ids, replay.start)
-    save(
-        run,
-        arm + ".json",
-        {
-            "arm": arm,
-            "device": device_id,
-            "focus": focus,
-            "scores": replay.scores,
-            "cpu_reference_warn": bool(status),
-            "modules": replay.executed,
-        },
-    )
+    return {
+        "device": device_id,
+        "focus": focus,
+        "scores": replay.scores,
+        "cpu_reference_warn": bool(status),
+        "modules": replay.executed,
+    }
+
+
+def score(run, arm, device_id):
+    meta = read_json(run / "meta.json")
+    model = Path(meta["archived_model"]) if arm == "archived_fp8" else run / "model"
+    result = score_model(meta, model, meta["weight_sha256"][arm], device_id, 35)
+    save(run, arm + ".json", {"arm": arm, **result})
+
+
+def repeat_window(scores, onset):
+    rows = [r for r in scores if r["target_position"] >= onset]
+    if [r["target_position"] for r in rows] != list(range(onset, onset + 32)):
+        raise ValueError("Expected 32 consecutive repeat-window rows")
+    wins = [r["target_position"] for r in rows if r["gap"] > 0]
+    return {
+        "strict_top1": len(wins),
+        "first_strict_top1": next(iter(wins), None),
+        "ties": sum(r["gap"] == 0 for r in rows),
+        "mean_gap": sum(r["gap"] for r in rows) / len(rows),
+    }
 
 
 def summarize(run):
@@ -224,22 +238,10 @@ def summarize(run):
             "delta_gap_to_strongest": b["gap_to_strongest"] - a["gap_to_strongest"],
         }
         print("PUBLISHED_UP", pos, json.dumps(changes[str(pos)]), flush=True)
-    window = {}
-    for arm, result in arms.items():
-        rows = [
-            r
-            for r in result["scores"]
-            if r["target_position"] >= marks["first_word"]["target_position"]
-        ]
-        if len(rows) != 32:
-            raise ValueError(f"{arm} has an incomplete repeat window")
-        wins = [r["target_position"] for r in rows if r["gap"] > 0]
-        window[arm] = {
-            "strict_top1": len(wins),
-            "first_strict_top1": next(iter(wins), None),
-            "ties": sum(r["gap"] == 0 for r in rows),
-            "mean_gap": sum(r["gap"] for r in rows) / len(rows),
-        }
+    window = {
+        arm: repeat_window(result["scores"], marks["first_word"]["target_position"])
+        for arm, result in arms.items()
+    }
     print("REPEAT_WINDOW", json.dumps(window), flush=True)
     return {
         "meta": meta,
