@@ -25,6 +25,8 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
 )
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
+    MXFP8_QUANT_MODE,
+    normalize_mxfp_scale,
     npu_moe_finalize_routing,
     npu_moe_init_routing,
     quant_mode_dtype,
@@ -374,29 +376,69 @@ def pre_permute_standard_to_ascend(
     topk_weights = topk_output.topk_weights.to(hidden_states.dtype)
     topk_ids = topk_output.topk_ids.to(torch.int32)
 
-    quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(layer)
-
-    routed = npu_moe_init_routing(
-        hidden_states,
-        topk_ids,
-        runner_config.num_experts,
-        quant_mode=quant_mode,
-        active_num=topk_ids.numel(),
+    runner_input, expanded_row_idx, tp_all_gather = prepare_ascend_standard_experts(
+        layer, hidden_states, topk_ids, runner_config.num_experts
     )
-
     running_state["ascend_routing"] = {
-        "expanded_row_idx": routed.expanded_row_idx,
+        "expanded_row_idx": expanded_row_idx,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
         "tp_all_gather": tp_all_gather,
     }
 
-    return AscendRunnerInput(
-        hidden_states=routed.hidden_states,
-        hidden_states_scale=routed.scale,
-        expert_tokens=routed.expert_tokens,
+    return runner_input
+
+
+def prepare_ascend_standard_experts(
+    layer, hidden_states: torch.Tensor, topk_ids: torch.Tensor, num_experts: int
+) -> tuple[AscendRunnerInput, torch.Tensor, bool]:
+    """Group and quantize expert activations independently of router weights."""
+    quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(layer)
+
+    fixed_group_ends = getattr(layer, "_ascend_fixed_group_ends", None)
+    fixed_reverse = getattr(layer, "_ascend_fixed_group_reverse", None)
+    token_count = hidden_states.shape[0]
+    static_groups = fixed_group_ends is not None and 0 < token_count < fixed_group_ends.shape[0]
+    if (
+        static_groups
+        and fixed_reverse is not None
+        and quant_mode == MXFP8_QUANT_MODE
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        # Fixed LongCat routing sends every token to every retained expert.
+        # CuBALS scaling (scale_alg=1) matches MXFP8 MoE routing's quantizer.
+        payload, scale = torch.ops.npu.npu_dynamic_mx_quant(
+            hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=1
+        )
+        scale = normalize_mxfp_scale(scale)
+        experts = num_experts
+        payload = payload.view(torch.uint8).repeat(experts, 1).view(payload.dtype)
+        scale = scale.view(torch.uint8).repeat(experts, 1, 1).view(scale.dtype)
+        expanded_row_idx = fixed_reverse[token_count, : token_count * experts]
+        expert_tokens = fixed_group_ends[token_count]
+        group_list_type = 0
+    else:
+        routed = npu_moe_init_routing(
+            hidden_states,
+            topk_ids,
+            num_experts,
+            quant_mode=quant_mode,
+            active_num=topk_ids.numel(),
+        )
+        payload, scale = routed.hidden_states, routed.scale
+        expanded_row_idx = routed.expanded_row_idx
+        expert_tokens = routed.expert_tokens
+        if fixed_group_ends is not None and token_count < fixed_group_ends.shape[0]:
+            expert_tokens = fixed_group_ends[token_count]
+            group_list_type = 0
+
+    runner_input = AscendRunnerInput(
+        hidden_states=payload,
+        hidden_states_scale=scale,
+        expert_tokens=expert_tokens,
         group_list_type=group_list_type,
     )
+    return runner_input, expanded_row_idx, tp_all_gather
 
 
 @register_pre_permute("ascend_ops", "ascend")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import logging
 from typing import List, NamedTuple, Optional
 
 import torch
@@ -19,7 +20,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
 if is_npu():
@@ -28,6 +29,7 @@ if is_npu():
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -181,6 +183,186 @@ def _get_indexer_query_shard(
 
 
 class DSANPUIndexerMixin:
+    def _sort_lsa_history_positions(self, indices: torch.Tensor) -> torch.Tensor:
+        # Leave the sink and sliding-window tokens in their prescribed order.
+        # Padding must remain after the valid history indices.
+        forced_width = self.num_init_tokens + self.num_local_tokens
+        history = indices[..., forced_width:]
+        if history.size(-1) == 0:
+            return indices
+        padding = torch.iinfo(indices.dtype).max
+        sorted_history = history.masked_fill(history < 0, padding).sort(dim=-1).values
+        sorted_history = sorted_history.masked_fill(sorted_history == padding, -1)
+        return torch.cat((indices[..., :forced_width], sorted_history), dim=-1)
+
+    def _forward_npu_lsa_v2(
+        self, query, key, weights, q_ends, kv_lengths, block_table, forward_inputs,
+    ) -> torch.Tensor:
+        """Use native BF16/FP32 history scores and restore the mandatory LSA windows."""
+        rescore = forward_inputs.get("lsa_v2_rescore", False)
+        width = query.size(0) // q_ends.numel()
+        exact_topk = forward_inputs.get("lsa_v2_exact_topk", 0)
+        exact_device = (
+            exact_topk > 0 and width <= 32 and query.is_contiguous() and key.is_contiguous()
+            and key.size(1) == 128 and key.size(2) == 1
+            and self.n_heads == 32 and self.head_dim == 128
+        )
+        topk = exact_topk if exact_device else 1280 if rescore else 1024
+        cached = forward_inputs.get("lsa_v2_metadata")
+        if (
+            cached is None
+            or cached[0] is not q_ends
+            or cached[1] is not kv_lengths
+            or cached[2] is not block_table
+        ):
+            op = torch.ops.longcat_qli_v2_probe
+            lengths = kv_lengths.to(device=query.device, dtype=torch.int32)
+            ends = q_ends.to(device=query.device, dtype=torch.int32)
+            query_cumulative = torch.cat((ends.new_zeros(1), ends))
+            history_lens = (lengths - self.num_local_tokens).clamp_min(width)
+            if exact_device and q_ends.numel() <= 4 and forward_inputs.get("lsa_v2_device_metadata"):
+                metadata = torch.ops.longcat_lsa_v2_exact.metadata(history_lens, width)
+            else:
+                metadata = op.metadata(
+                    query_cumulative, history_lens, self.n_heads, key.size(2), self.head_dim,
+                    width, block_table.size(1) * key.size(1), topk, 0, 3,
+                )
+            row = torch.arange(1, width + 1, dtype=torch.int32, device=query.device)
+            visible = (lengths[:, None] - width + row).reshape(-1, 1)
+            sink_count = visible.clamp_max(self.num_init_tokens)
+            local_start = torch.maximum(visible - self.num_local_tokens, sink_count)
+            forced_count = sink_count + visible - local_start
+            columns = torch.arange(self.index_topk, dtype=torch.int32, device=query.device)
+            history_len = self.index_topk - self.num_init_tokens - self.num_local_tokens
+            history_cols = (columns[None, :] - forced_count).clamp(0, history_len - 1).long()
+            window = torch.where(
+                columns[None, :] < sink_count, columns[None, :],
+                local_start + columns[None, :] - sink_count,
+            )
+            cached = (
+                q_ends, kv_lengths, block_table, query_cumulative, history_lens, metadata,
+                local_start, columns[None, :] < forced_count, history_cols, window,
+                visible,
+                columns[:topk], history_len,
+                block_table.repeat_interleave(width, dim=0) if rescore else None,
+            )
+            forward_inputs["lsa_v2_metadata"] = cached
+
+        (
+            _, _, _, query_cumulative, history_lens, metadata, local_start,
+            forced, history_cols, window, visible, order, history_len, request_pages,
+        ) = cached
+        weights = weights.float()
+        sort_scores = forward_inputs["lsa_v2_sort_scores"]
+        if exact_device:
+            indices, values = torch.ops.longcat_lsa_v2_exact.forward(
+                query, key, weights, query_cumulative, history_lens, block_table,
+                metadata, width, topk,
+            )
+            if forward_inputs.get("lsa_v2_exact_restore"):
+                return torch.ops.longcat_lsa_v2_exact.restore(indices, values, visible)
+        else:
+            indices, values = torch.ops.longcat_qli_v2_probe.forward(
+                query, key, weights, weights, weights, query_cumulative, history_lens,
+                block_table, metadata, width, topk, 0, 3, sort_scores and not rescore,
+            )
+        indices = indices.squeeze(1)
+        valid = (indices >= self.num_init_tokens) & (indices < local_start)
+        if rescore:
+            page = key.size(1)
+            tokens = indices.clamp_min(0).long()
+            block = request_pages.gather(1, tokens // page).long()
+            physical = block * page + tokens % page
+            candidates = key.reshape(-1, self.head_dim).index_select(0, physical.flatten())
+            candidates = candidates.reshape(query.size(0), topk, self.head_dim)
+            dots = torch.ops.aten.bmm.dtype(query, candidates.transpose(1, 2), torch.float32)
+            weighted = dots.relu() * weights.unsqueeze(-1)
+            # Match the original AIV kernel's FP32 reduction tree. First add
+            # the two 16-head groups, then add pairs at decreasing offsets.
+            reduced = weighted[:, :16] + weighted[:, 16:]
+            for half in (8, 4, 2, 1):
+                reduced = reduced[:, :half] + reduced[:, half:]
+            scores = reduced.squeeze(1)
+        else:
+            scores = values.squeeze(1).float()
+        if sort_scores or rescore:
+            scores = scores.masked_fill(~valid, float("-inf"))
+            selected = scores.topk(history_len, dim=-1)
+            missing = selected.values == float("-inf")
+        else:
+            selected = torch.where(valid, order, topk).topk(history_len, dim=-1, largest=False)
+            missing = selected.values == topk
+        history = indices.gather(1, selected.indices).masked_fill(missing, -1)
+        return torch.where(forced, window, history.gather(1, history_cols))
+
+    def _forward_npu_lsa_shortlist(
+        self, query, key, weights, q_ends, kv_lengths, block_table, layer_id, pool,
+    ) -> torch.Tensor:
+        """Use FP8 to propose candidates, then rerank the shortlist with BF16 keys."""
+        width = query.size(0) // q_ends.numel()
+        forward_inputs = get_forward().npu_mla_forward_inputs
+        cached = forward_inputs.get("lsa_shortlist_metadata") if forward_inputs is not None else None
+        if (
+            cached is None
+            or cached[0] is not q_ends
+            or cached[1] is not kv_lengths
+            or cached[2] is not block_table
+        ):
+            history_len = self.index_topk - self.num_init_tokens - self.num_local_tokens
+            lengths = kv_lengths.to(device=query.device, dtype=torch.int32)
+            query_ends = q_ends.to(device=query.device, dtype=torch.int32)
+            rows = torch.arange(1, width + 1, dtype=torch.int32, device=query.device)
+            visible = (lengths[:, None] - width + rows).reshape(-1, 1)
+            sink_count = visible.clamp_max(self.num_init_tokens)
+            local_start = torch.maximum(visible - self.num_local_tokens, sink_count)
+            forced_count = sink_count + visible - local_start
+            columns = torch.arange(self.index_topk, dtype=torch.int32, device=query.device)[None, :]
+            history_cols = (columns - forced_count).clamp(0, history_len - 1).long()
+            window = torch.where(columns < sink_count, columns, local_start + columns - sink_count)
+            cached = (
+                q_ends, kv_lengths, block_table, query_ends,
+                (lengths - self.num_local_tokens).clamp_min(width),
+                block_table.repeat_interleave(width, dim=0),
+                local_start, columns < forced_count, history_cols, window, history_len,
+            )
+            if forward_inputs is not None:
+                forward_inputs["lsa_shortlist_metadata"] = cached
+        (
+            _, _, _, query_ends, vendor_lengths, request_pages,
+            local_start, forced, history_cols, window, history_len,
+        ) = cached
+
+        q, q_scale = _quantize_npu_indexer_activation(
+            query, pool.indexer_hadamard_128, torch.float8_e4m3fn
+        )
+        qkey, k_scale = pool.get_lsa_shortlist_buffers(layer_id)
+        subset = torch_npu.npu_quant_lightning_indexer(
+            query=q, key=qkey, weights=weights.to(torch.bfloat16),
+            query_dequant_scale=q_scale, key_dequant_scale=k_scale,
+            query_quant_mode=0, key_quant_mode=0,
+            actual_seq_lengths_query=query_ends, actual_seq_lengths_key=vendor_lengths,
+            block_table=block_table, layout_query="TND", layout_key="PA_BSND",
+            sparse_count=pool.lsa_shortlist_size, sparse_mode=3,
+        ).squeeze(1)
+        valid = (subset >= self.num_init_tokens) & (subset < local_start)
+        keep = pool.lsa_unreranked_prefix
+        tokens = subset[:, keep:].clamp_min(0).long()
+        page = pool.index_page_size
+        blocks = request_pages.gather(1, tokens // page)
+        slots = blocks.long() * page + tokens % page
+        keys = key.reshape(-1, self.head_dim).index_select(0, slots.flatten())
+        keys = keys.reshape(query.size(0), -1, self.head_dim)
+        scores = torch.ops.aten.bmm.dtype(query, keys.transpose(1, 2), torch.float32)
+        scores = (scores.relu() * weights.float().unsqueeze(-1)).sum(dim=1)
+        if keep:
+            priority = 1e7 - torch.arange(keep, dtype=torch.float32, device=query.device)
+            scores = torch.cat((priority.expand(query.size(0), -1), scores), dim=-1)
+        selection = scores.masked_fill(~valid, float("-inf")).topk(history_len, dim=-1)
+        history = subset.gather(1, selection.indices).masked_fill(
+            selection.values == float("-inf"), -1
+        )
+        return torch.where(forced, window, history.gather(1, history_cols))
+
     def _forward_npu_lsa_indexer(
         self,
         query: torch.Tensor,
@@ -201,15 +383,47 @@ class DSANPUIndexerMixin:
 
         # Unlike torch_npu's indexer, the LSA operator takes leading-zero
         # INT64 cumulative lengths for BOTH Q and KV. KV includes cached tokens.
-        q_ends = actual_seq_lengths_q.to(device=query.device, dtype=torch.int64)
-        kv_lengths = actual_seq_lengths_kv.to(device=query.device, dtype=torch.int64)
-        zero = q_ends.new_zeros(1)
+        forward_inputs = get_forward().npu_mla_forward_inputs
+        canonical_order = forward_inputs is not None and forward_inputs.get("lsa_canonical_order", False)
+        v2_indices = None
+        if (
+            forward_inputs is not None
+            and forward_inputs.get("lsa_v2_sort_scores") is not None
+            and self.num_init_tokens == 16
+            and self.num_local_tokens == 1024
+            and self.index_topk == 2048
+            and self.n_heads == 32
+            and query.shape[0] % actual_seq_lengths_q.numel() == 0
+        ):
+            v2_indices = self._forward_npu_lsa_v2(
+                query, key, weights, actual_seq_lengths_q, actual_seq_lengths_kv,
+                block_table, forward_inputs,
+            )
+            if not forward_inputs.get("lsa_v2_diagnostics"):
+                return self._sort_lsa_history_positions(v2_indices) if canonical_order else v2_indices
+        cached = forward_inputs.get("lsa_cumulative_lengths") if forward_inputs is not None else None
+        if (
+            cached is not None
+            and cached[0] is actual_seq_lengths_q
+            and cached[1] is actual_seq_lengths_kv
+        ):
+            q_cumulative, kv_cumulative = cached[2:]
+        else:
+            q_ends = actual_seq_lengths_q.to(device=query.device, dtype=torch.int64)
+            kv_lengths = actual_seq_lengths_kv.to(device=query.device, dtype=torch.int64)
+            zero = q_ends.new_zeros(1)
+            q_cumulative = torch.cat((zero, q_ends))
+            kv_cumulative = torch.cat((zero, kv_lengths.cumsum(0)))
+            if forward_inputs is not None:
+                forward_inputs["lsa_cumulative_lengths"] = (
+                    actual_seq_lengths_q, actual_seq_lengths_kv, q_cumulative, kv_cumulative
+                )
         indices, _ = torch.ops.npu.mlp_lightning_indexer(
             query,
             key,
             weights.float(),
-            cur_seq_lengths_query=torch.cat((zero, q_ends)),
-            cur_seq_lengths_key=torch.cat((zero, kv_lengths.cumsum(0))),
+            cur_seq_lengths_query=q_cumulative,
+            cur_seq_lengths_key=kv_cumulative,
             block_table=block_table,
             layout_query="TND",
             layout_key="PA_BSND",
@@ -223,7 +437,20 @@ class DSANPUIndexerMixin:
         )
 
         # Share logical token indices with the next attention, like ordinary DSA.
-        return indices.squeeze(1)
+        indices = indices.squeeze(1)
+        if v2_indices is not None and get_parallel().attn_dp_rank == 0:
+            baseline, candidate = indices.cpu(), v2_indices.cpu()
+            same_order = (baseline == candidate).all(dim=1).sum().item()
+            left = [set(row) for row in baseline.tolist()]
+            right = [set(row) for row in candidate.tolist()]
+            differences = [len(a - b) for a, b in zip(left, right)]
+            logger.info(
+                "LSA V2 diagnostic layer=%s rows=%d same_order=%d same_set=%d max_missing=%d q_ends=%s kv_lengths=%s",
+                getattr(self, "layer_id", None), len(left), same_order,
+                sum(diff == 0 for diff in differences), max(differences),
+                actual_seq_lengths_q.cpu().tolist(), actual_seq_lengths_kv.cpu().tolist(),
+            )
+        return self._sort_lsa_history_positions(indices) if canonical_order else indices
 
     def forward_npu(
         self,
@@ -442,6 +669,12 @@ class DSANPUIndexerMixin:
             )
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         pool.set_index_k_buffer(layer_id, indexer_cache_loc, k)
+        use_shortlist = bool(getattr(pool, "lsa_shortlist_size", 0))
+        if use_shortlist:
+            qkey, qscale = _quantize_npu_indexer_activation(
+                k, pool.indexer_hadamard_128, torch.float8_e4m3fn
+            )
+            pool.set_lsa_shortlist_buffers(layer_id, indexer_cache_loc, qkey, qscale)
         if is_prefill:
             if (
                 self.dsa_enable_prefill_cp
@@ -492,6 +725,18 @@ class DSANPUIndexerMixin:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
         block_table = get_attn_backend().forward_metadata.block_tables
         if self.num_init_tokens or self.num_local_tokens:
+            if (
+                use_shortlist
+                and forward_batch.forward_mode.is_target_verify()
+                and actual_seq_lengths_q.numel() > 0
+                and q.shape[0] % actual_seq_lengths_q.numel() == 0
+                and q.shape[0] >= 12 * actual_seq_lengths_q.numel()
+                and self.index_topk == 2048
+            ):
+                return self._forward_npu_lsa_shortlist(
+                    q.view(-1, self.n_heads, self.head_dim), past_key_states, weights,
+                    actual_seq_lengths_q, actual_seq_lengths_kv, block_table, layer_id, pool,
+                )
             return self._forward_npu_lsa_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
                 past_key_states,

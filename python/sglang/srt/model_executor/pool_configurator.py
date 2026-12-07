@@ -686,8 +686,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         element_size = torch._utils._element_size(
             DSATokenToKVPool.index_k_with_scale_buffer_dtype
         )
+        shortlist_bytes = 0
         if _is_npu:
-            dtype = kvc.kv_cache_dtype
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                ascend_dsa_index_cache_override,
+                ascend_lsa_shortlist_settings,
+            )
+
+            if ascend_lsa_shortlist_settings(kvc)[0]:
+                shortlist_bytes = index_head_dim + torch.float32.itemsize
+            dtype = ascend_dsa_index_cache_override(kvc) or kvc.kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_size_per_token = index_head_dim
@@ -745,7 +753,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         return int(
-            indexer_size_per_token * num_indexer_layers * element_size * indexer_ratio
+            (indexer_size_per_token * element_size + shortlist_bytes)
+            * num_indexer_layers
+            * indexer_ratio
         )
 
     def calculate_pool_sizes(

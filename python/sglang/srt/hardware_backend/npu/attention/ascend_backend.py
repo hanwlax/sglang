@@ -49,6 +49,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
+    get_forward,
     get_parallel,
     get_spec,
 )
@@ -2055,6 +2056,18 @@ class AscendAttnBackend(AttentionBackend):
             if self.kv_cache_dtype == torch.float8_e4m3fn:
                 assert q_nope.dtype == q_pe.dtype == torch.bfloat16
                 packed = k_nope.view(torch.float8_e4m3fn)
+                mla_inputs = get_forward().npu_mla_forward_inputs
+                if mla_inputs is None:
+                    query_lengths = actual_seq_qlen.to(device=q_nope.device, dtype=torch.int32)
+                    kv_lengths = actual_seq_lengths_kv.to(device=q_nope.device, dtype=torch.int32)
+                else:
+                    lengths_key = ("sfa_lengths", actual_seq_qlen, actual_seq_lengths_kv, q_nope.device)
+                    if lengths_key not in mla_inputs:
+                        mla_inputs[lengths_key] = (
+                            actual_seq_qlen.to(device=q_nope.device, dtype=torch.int32),
+                            actual_seq_lengths_kv.to(device=q_nope.device, dtype=torch.int32),
+                        )
+                    query_lengths, kv_lengths = mla_inputs[lengths_key]
                 attn_out = torch_npu.npu_kv_quant_sparse_flash_attention(
                     query=torch.cat((q_nope, q_pe), dim=-1).contiguous(),
                     key=packed,
@@ -2065,12 +2078,8 @@ class AscendAttnBackend(AttentionBackend):
                     value_quant_mode=2,
                     key_dequant_scale=None,
                     value_dequant_scale=None,
-                    actual_seq_lengths_query=actual_seq_qlen.to(
-                        device=q_nope.device, dtype=torch.int32
-                    ),
-                    actual_seq_lengths_kv=actual_seq_lengths_kv.to(
-                        device=q_nope.device, dtype=torch.int32
-                    ),
+                    actual_seq_lengths_query=query_lengths,
+                    actual_seq_lengths_kv=kv_lengths,
                     block_table=self.forward_metadata.block_tables,
                     sparse_block_size=1,
                     layout_query="TND",

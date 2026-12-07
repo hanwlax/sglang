@@ -7,16 +7,22 @@ import torch
 from sglang.kernels.ops.gemm import npu_w8a8_block_fp8_grouped_matmul
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.standard_dispatch import set_dispatch_dtype
+from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+    _dequant_e4m3fn_to_float32,
+    _get_float4_e2m1fn_x2_dtype,
+)
 from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     process_npu_arch35_mxfp8_linear_weights,
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUW4A8MXFP4MoEMethod,
     _pair_pack_mxfp_act_scale,
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
     build_ascend_quant_info,
     create_ascend_moe_runner,
+    prepare_w4a8_mxfp_weight,
 )
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
@@ -70,7 +76,10 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
                 f"got {dispatcher_dtype!r}"
             )
         super().__init__(quant_config)
-        self.requant_block_fp8 = envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
+        self.requant_moe_mxfp4 = getattr(quant_config, "longcat_moe_mxfp4", False)
+        self.requant_block_fp8 = (
+            self.requant_moe_mxfp4 or envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
+        )
         self._weights_prepared = False
         self._force_bf16_dispatch = (
             dispatcher_dtype == "bf16" or envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
@@ -95,7 +104,10 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
                 "Ascend block FP8 MoE does not support gemm1_alpha, "
                 "gemm1_beta or gemm1_clamp_limit; swiglu_limit is supported"
             )
-        if self.requant_block_fp8:
+        if self.requant_moe_mxfp4:
+            w13_kernel = NPUW4A8MXFP4MoEMethod(weight_prefix="w13")
+            w2_kernel = NPUW4A8MXFP4MoEMethod(weight_prefix="w2")
+        elif self.requant_block_fp8:
             w13_kernel = NPUMXFP8MoEMethod("w13")
             w2_kernel = NPUMXFP8MoEMethod("w2")
         else:
@@ -131,6 +143,11 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
             if not weight.is_npu:
                 weight = weight.to(f"npu:{torch.npu.current_device()}")
             scale = scale_param.data.to(weight.device)
+            if self.requant_moe_mxfp4:
+                weight_param.data, scale_param.data = self._requantize_experts_mxfp4(
+                    weight, scale
+                )
+                continue
             experts, rows, cols = weight.shape
             quantized = torch.empty_like(weight)
             mx_scale = torch.empty(
@@ -154,6 +171,38 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
         self._weights_prepared = True
 
         layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
+
+    def _requantize_experts_mxfp4(self, weight, scale):
+        fp4_dtype = _get_float4_e2m1fn_x2_dtype()
+        if fp4_dtype is None:
+            raise RuntimeError("LongCat MXFP4 expert tuning requires Ascend float4 support")
+        experts, rows, cols = weight.shape
+        block_n, block_k = self.weight_block_size
+        if scale.dtype != torch.float32 or cols % 64:
+            raise ValueError("LongCat MXFP4 expects FP32 block scales and K divisible by 64")
+        packed = torch.empty(
+            experts, rows, cols // 2, device=weight.device, dtype=torch.uint8
+        )
+        exponent = torch.empty(
+            experts, rows, cols // 32, device=weight.device, dtype=torch.uint8
+        )
+        for expert in range(experts):
+            expanded = scale[expert].repeat_interleave(
+                block_n, dim=0
+            ).repeat_interleave(block_k, dim=1)
+            dequantized = (
+                _dequant_e4m3fn_to_float32(weight[expert]) * expanded[:rows, :cols]
+            ).to(torch.bfloat16)
+            encoded, encoded_scale = torch.ops.npu.npu_dynamic_mx_quant(
+                dequantized,
+                dst_type=fp4_dtype,
+                round_mode="rint",
+                scale_alg=2,
+                dst_type_max=7.25,
+            )
+            packed[expert].copy_(encoded.view(torch.uint8))
+            exponent[expert].copy_(encoded_scale.view(torch.uint8).reshape(rows, -1))
+        return prepare_w4a8_mxfp_weight(packed, exponent)
 
     def _prepare_dispatch_output(self, dispatch_output):
         if not self.requant_block_fp8 or not dispatch_output.format.is_deepep_ll():
@@ -187,6 +236,17 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
         scale = scale.view(torch.uint8).reshape(rows, cols // 32).contiguous()
         scale = _pair_pack_mxfp_act_scale(scale)
         return dispatch_output._replace(hidden_states_scale=scale)
+
+    def project_local_experts(self, layer, hidden_states, expert_ids):
+        from sglang.srt.layers.moe.moe_runner.ascend import prepare_ascend_standard_experts
+
+        expert_input, expanded_rows, tp_all_gather = prepare_ascend_standard_experts(
+            layer, hidden_states, expert_ids, self.moe_runner_config.num_experts
+        )
+        if tp_all_gather:
+            raise RuntimeError("Deferred local expert weighting requires replicated activations")
+        output = self.runner.runner_core.run(expert_input, build_ascend_quant_info(layer), {})
+        return output.hidden_states, expanded_rows
 
     def apply(self, layer, dispatch_output):
         return self.runner.run(

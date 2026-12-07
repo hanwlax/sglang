@@ -133,6 +133,51 @@ from sglang.srt.utils.device import (
 logger = logging.getLogger(__name__)
 
 
+def ascend_dsa_index_cache_override(
+    kvc: KVCacheConfigurator,
+) -> Optional[torch.dtype]:
+    """Keep local/init-aware LSA index keys in their input dtype with packed FP8 MLA."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if kvc.kv_cache_dtype != torch.float8_e4m3fn or not is_npu_arch35():
+        return None
+    hf_config = kvc.model_config.hf_config
+    if (
+        getattr(hf_config, "index_init_tokens", 0)
+        or getattr(hf_config, "index_local_tokens", 0)
+    ):
+        return kvc.model_dtype
+    return None
+
+
+def ascend_lsa_shortlist_settings(kvc: KVCacheConfigurator) -> tuple[int, int]:
+    """Resolve the optional companion index cache for local LongCat verification."""
+    hf = kvc.model_config.hf_config
+    shortlist = getattr(hf, "longcat_npu_lsa_shortlist_size", 0)
+    if kvc.is_draft_worker or not shortlist:
+        return 0, 0
+    keep = getattr(hf, "longcat_npu_lsa_unreranked_prefix", 0)
+    memory = get_memory()
+    parallel = get_parallel()
+    if not (
+        shortlist in (1280, 1536, 2048)
+        and 0 <= keep <= 768
+        and getattr(hf, "index_init_tokens", 0) == 16
+        and getattr(hf, "index_local_tokens", 0) == 1024
+        and ascend_dsa_index_cache_override(kvc) == torch.bfloat16
+        and get_schedule().page_size == 128
+        and parallel.attn_tp_size == parallel.attn_dcp_size == parallel.pp_size == 1
+        and get_disagg().disaggregation_mode == "null"
+        and get_spec().speculative_eagle_topk == 1
+        and not memory.enable_hierarchical_cache
+        and not memory.enable_hisparse
+        and not memory.enable_unified_cache_external_linker
+        and not envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+    ):
+        raise ValueError("LongCat LSA shortlist requires local Ascend 950 top-k-one verification")
+    return shortlist, keep
+
+
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
@@ -2251,6 +2296,11 @@ class KVCacheConfigurator:
             index_size=index_size,
             index_page_size=get_schedule().page_size,
             indexer_layer_ids=indexer_layer_ids,
+            index_cache_dtype=(
+                ascend_dsa_index_cache_override(self)
+                if is_dsa_model and use_dsa_fp8_kv_cache_storage
+                else None
+            ),
             kv_cache_dim=(
                 calculate_mla_kv_cache_dim(
                     model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
@@ -2266,6 +2316,7 @@ class KVCacheConfigurator:
             end_layer=self.layer_info.end_layer,
             use_combined_kv_buffer=self.use_combined_kv_buffer,
             modelslim_cache_layout=self.modelslim_cache_layout,
+            lsa_shortlist_settings=ascend_lsa_shortlist_settings(self) if is_dsa_model else (0, 0),
         )
         return token_to_kv_pool
 

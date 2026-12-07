@@ -13,9 +13,10 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils import is_npu, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -74,11 +75,27 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
             "(only topk=1 is supported)"
         )
-    if attn_dp_enabled_of(resolved_view(server_args)):
-        return (
-            "attention DP is not supported "
-            "(adaptive tier decisions are not synchronized across DP ranks)"
+    parallel = resolved_view(server_args)
+    if attn_dp_enabled_of(parallel):
+        overrides = json.loads(cfg.json_model_override_args or "{}")
+        can_adapt_locally = (
+            is_npu()
+            and overrides.get("longcat_npu_local_adaptive", False)
+            and overrides.get("shared_host_oe", False)
+            and not overrides.get("shard_oe_across_dp", False)
+            and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+            and parallel.enable_dp_attention_local_control_broadcast
+            and parallel.enable_dp_lm_head
+            and parallel.attn_dp_size == parallel.moe_dp_size == parallel.tp_size
+            and parallel.attn_cp_size == parallel.pp_size == parallel.ep_size == 1
+            and parallel.moe_dense_tp_size == 1
+            and parallel.moe_a2a_backend == "none"
         )
+        if not can_adapt_locally:
+            return (
+                "attention DP is not supported "
+                "(adaptive tier decisions are not synchronized across DP ranks)"
+            )
     if resolved_view(server_args).enable_multi_layer_eagle:
         return (
             "enable_multi_layer_eagle=True is not supported "
@@ -166,6 +183,17 @@ class AdaptiveStepSlot:
         self.down_hysteresis = cfg.get("down_hysteresis", -0.25)
         self.up_hysteresis = cfg.get("up_hysteresis", 0.0)
         self.ceiling_coeff = cfg.get("ceiling_coeff", 0)
+        self.step_cost_ms = {
+            int(step): float(cost) for step, cost in cfg.get("step_cost_ms", {}).items()
+        }
+        if self.step_cost_ms and (
+            set(self.step_cost_ms) != set(candidates)
+            or candidates[0] < 1
+            or any(not math.isfinite(cost) or cost <= 0 for cost in self.step_cost_ms.values())
+        ):
+            raise ValueError("step_cost_ms must give a positive cost for every positive candidate step")
+        self.acceptance_survival: list[float] = []
+        self.cost_improvement_margin = cfg.get("cost_improvement_margin", 0.02)
 
         if initial_steps in self.candidate_steps:
             self.current_steps = initial_steps
@@ -192,6 +220,17 @@ class AdaptiveStepSlot:
             self.ema_accept_len = (
                 1 - self.ema_alpha
             ) * self.ema_accept_len + self.ema_alpha * batch_avg
+            if self.step_cost_ms:
+                # Perfect acceptance reveals nothing about the remaining tail.
+                for i in range(self.current_steps):
+                    observed = sum(n > i for n in num_correct_drafts_per_req) / len(
+                        num_correct_drafts_per_req
+                    )
+                    if i == len(self.acceptance_survival):
+                        self.acceptance_survival.append(observed)
+                    else:
+                        last = self.acceptance_survival[i]
+                        self.acceptance_survival[i] = last + self.ema_alpha * (observed - last)
 
         self._batch_count += 1
         if self._batch_count <= self.warmup_batches:
@@ -205,6 +244,8 @@ class AdaptiveStepSlot:
     def _recompute_params(self) -> bool:
         """Recompute steps from EMA. Returns True if params changed."""
         old_steps = self.current_steps
+        if self.step_cost_ms and self.acceptance_survival:
+            return self._choose_steps_by_tpot()
         current_idx = self.candidate_steps.index(old_steps)
         old_idx = current_idx
 
@@ -251,6 +292,31 @@ class AdaptiveStepSlot:
                 target = self.candidate_steps[current_idx]
 
         return self._apply_target_steps(old_steps, target)
+
+    def _choose_steps_by_tpot(self) -> bool:
+        # A verify also emits the target's bonus token. For steps beyond the
+        # observed width, extrapolate with the last conditional accept rate.
+        estimates = [1.0]
+        survival = 1.0
+        continuation = 1.0
+        for i in range(self.candidate_steps[-1]):
+            if i < len(self.acceptance_survival):
+                measured = min(survival, self.acceptance_survival[i])
+                continuation = measured / survival if survival else 0.0
+                survival = measured
+            else:
+                survival *= continuation
+            estimates.append(estimates[-1] + survival)
+
+        costs = {
+            step: self.step_cost_ms[step] / estimates[step]
+            for step in self.candidate_steps
+        }
+        selected = min(self.candidate_steps, key=costs.__getitem__)
+        current = self.current_steps
+        if costs[selected] >= costs[current] * (1 - self.cost_improvement_margin):
+            return False
+        return self._apply_target_steps(current, selected)
 
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
         if target != old_steps:

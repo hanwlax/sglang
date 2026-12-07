@@ -1329,6 +1329,27 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     )
 
 
+def uses_independent_dp_scheduler(moe_a2a_backend=None) -> bool:
+    if not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+        return False
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    parallel = get_parallel()
+    backend = moe_a2a_backend if moe_a2a_backend is not None else get_moe_a2a_backend()
+    return (
+        parallel.attn_dp_enabled
+        and parallel.enable_dp_attention_local_control_broadcast
+        and parallel.enable_dp_lm_head
+        and parallel.attn_tp_size == parallel.attn_cp_size == parallel.pp_size == 1
+        and parallel.moe_tp_size == parallel.moe_ep_size == parallel.moe_dense_tp_size == 1
+        and parallel.moe_dp_size == parallel.num_dp_ranks == parallel.tp_size
+        and backend.is_none()
+        and get_exec().moe.elastic_ep_backend is None
+        and not get_exec().overlap.enable_two_batch_overlap
+        and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+    )
+
+
 def require_mlp_tp_gather(*, moe_a2a_backend=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
@@ -1339,6 +1360,10 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         moe_a2a_backend = get_moe_a2a_backend()
     elif not isinstance(moe_a2a_backend, MoeA2ABackend):
         moe_a2a_backend = MoeA2ABackend(moe_a2a_backend)
+
+    if uses_independent_dp_scheduler(moe_a2a_backend):
+        # With local FFNs, draft and target choose graph batches from local counts.
+        return False
 
     # elastic-EP scale-up widens num_dp_ranks on the published config
     if get_parallel().attn_dp_enabled:

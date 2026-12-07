@@ -698,6 +698,8 @@ class ForwardFlags:
     _DEFAULTS = {
         "multi_stream": False,
         "moe_output_buffer": None,
+        # Opt-in cache of token-invariant NPU MLA inputs, scoped to the model stack.
+        "npu_mla_forward_inputs": None,
         # Attention-TP input-scattering (set per forward by
         # AttnTpContext.maybe_input_scattered / set_attn_inputs).
         "attn_input_scattered": False,
@@ -739,6 +741,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "npu_mla_forward_inputs",
         }
     )
 

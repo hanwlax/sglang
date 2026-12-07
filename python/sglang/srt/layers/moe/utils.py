@@ -811,10 +811,12 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
 
 def is_moe_input_scattered_across_dp_ranks() -> bool:
     """Whether sparse MoE routing runs on a DP-local token shard."""
+    parallel = get_parallel()
     return (
         not get_moe_a2a_backend().is_none()
         or should_use_flashinfer_cutlass_moe_fp4_allgather()
-        or get_parallel().dwdp_size > 1
+        or parallel.dwdp_size > 1
+        or 1 < parallel.moe_dp_size == parallel.attn_dp_size == parallel.tp_size
     )
 
 

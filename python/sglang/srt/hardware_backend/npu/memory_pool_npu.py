@@ -714,10 +714,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         end_layer: Optional[int] = None,
         index_page_size: Optional[int] = None,
         indexer_layer_ids: Optional[Sequence[int]] = None,
+        index_cache_dtype: Optional[torch.dtype] = None,
         kv_cache_dim: Optional[int] = None,
         is_draft_worker: bool = False,
         use_combined_kv_buffer: bool = False,
         modelslim_cache_layout=None,
+        lsa_shortlist_settings: tuple[int, int] = (0, 0),
     ):
         # MLAPO historically owned NZ writes. Keep the allocation unchanged and
         # write into the NZ-addressed view below so ordinary MLA (including
@@ -783,8 +785,17 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             requested_kv_cache_dim if self.dsa_kv_cache_store_fp8 else kv_lora_rank
         )
         self.kr_cache_dim = 0 if self.dsa_kv_cache_store_fp8 else qk_rope_head_dim
+        self.index_cache_dtype = (
+            self.dtype if index_cache_dtype is None else index_cache_dtype
+        )
+        self.index_store_dtype = (
+            self.store_dtype if index_cache_dtype is None else index_cache_dtype
+        )
         self.index_k_scale_buffer = None
         self.indexer_hadamard_128 = None
+        self.lsa_shortlist_size, self.lsa_unreranked_prefix = lsa_shortlist_settings
+        self.lsa_shortlist_k = None
+        self.lsa_shortlist_scale = None
         self.index_page_size = page_size if index_page_size is None else index_page_size
         self.index_size = size if index_size is None else index_size
         parallel = get_parallel()
@@ -861,10 +872,14 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         1,
                         self.index_head_dim,
                     ),
-                    dtype=self.store_dtype,
+                    dtype=self.index_store_dtype,
                     device=self.device,
                 )
-                if self.dsa_kv_cache_store_fp8 and self.num_indexer_layers > 0:
+                if (
+                    self.dsa_kv_cache_store_fp8
+                    and self.index_cache_dtype == torch.float8_e4m3fn
+                    and self.num_indexer_layers > 0
+                ):
                     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
                         create_npu_hadamard_128,
                     )
@@ -873,6 +888,18 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         (*self.index_k_buffer.shape[:-2], 1),
                         dtype=torch.float32,
                         device=self.device,
+                    )
+                    self.indexer_hadamard_128 = create_npu_hadamard_128(
+                        self.index_head_dim, self.device
+                    )
+                if self.lsa_shortlist_size:
+                    from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+                        create_npu_hadamard_128,
+                    )
+
+                    self.lsa_shortlist_k = torch.zeros_like(self.index_k_buffer, dtype=torch.uint8)
+                    self.lsa_shortlist_scale = torch.zeros(
+                        self.index_k_buffer.shape[:-1], dtype=torch.float32, device=self.device
                     )
                     self.indexer_hadamard_128 = create_npu_hadamard_128(
                         self.index_head_dim, self.device
@@ -953,6 +980,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         if self.index_k_scale_buffer is not None:
             kv_size_bytes += get_tensor_size_bytes(self.index_k_scale_buffer)
+        if self.lsa_shortlist_k is not None:
+            kv_size_bytes += self.lsa_shortlist_k.nbytes + self.lsa_shortlist_scale.nbytes
         return kv_size_bytes
 
     def _raise_if_native_kv_cache_disabled(self):
@@ -984,6 +1013,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def _clear_buffers(self):
         if self.use_combined_kv_buffer:
             del self.k_buffer, self.v_buffer
+        self.lsa_shortlist_k = self.lsa_shortlist_scale = None
         super()._clear_buffers()
 
     def get_state_buf_infos(self):
@@ -1021,14 +1051,30 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if getattr(self, "index_k_buffer", None) is None:
             raise RuntimeError("NPU MLA index KV cache is not allocated.")
 
-        if self.store_dtype != self.dtype:
-            return self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
-                self.dtype
-            )
-        return self.index_k_buffer[self._get_indexer_slot(layer_id)]
+        index = self.index_k_buffer[self._get_indexer_slot(layer_id)]
+        if self.index_store_dtype != self.index_cache_dtype:
+            return index.view(self.index_cache_dtype)
+        return index
 
     def _get_indexer_slot(self, layer_id: int) -> int:
         return self.indexer_layer_id_to_slot[layer_id]
+
+    def get_lsa_shortlist_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        slot = self._get_indexer_slot(layer_id)
+        return self.lsa_shortlist_k[slot].view(torch.float8_e4m3fn), self.lsa_shortlist_scale[slot]
+
+    def set_lsa_shortlist_buffers(
+        self, layer_id: int, loc: torch.Tensor, key: torch.Tensor, scale: torch.Tensor
+    ) -> None:
+        slot = self._get_indexer_slot(layer_id)
+        loc = loc.reshape(-1, 1)
+        torch_npu.npu_scatter_nd_update_(
+            self.lsa_shortlist_k[slot].view(-1, self.index_head_dim),
+            loc, key.reshape(-1, self.index_head_dim).view(torch.uint8),
+        )
+        torch_npu.npu_scatter_nd_update_(
+            self.lsa_shortlist_scale[slot].view(-1, 1), loc, scale.reshape(-1, 1)
+        )
 
     def get_index_k_scale_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
@@ -1224,11 +1270,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             "set_index_k_buffer (NPU MLA, raw virtual loc)",
         )
 
-        if index_k.dtype != self.dtype:
-            index_k = index_k.to(self.dtype)
+        if index_k.dtype != self.index_cache_dtype:
+            index_k = index_k.to(self.index_cache_dtype)
 
-        if self.store_dtype != self.dtype:
-            index_k = index_k.view(self.store_dtype)
+        if self.index_store_dtype != self.index_cache_dtype:
+            index_k = index_k.view(self.index_store_dtype)
 
         torch_npu.npu_scatter_nd_update_(
             self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
@@ -1274,6 +1320,9 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             buffers.append(self.index_k_buffer[slot].flatten(0, 1))
             if self.index_k_scale_buffer is not None:
                 buffers.append(self.index_k_scale_buffer[slot].flatten(0, 1))
+            if self.lsa_shortlist_k is not None:
+                buffers.append(self.lsa_shortlist_k[slot].flatten(0, 1))
+                buffers.append(self.lsa_shortlist_scale[slot].flatten(0, 1))
         if self.dsa_kv_cache_store_fp8:
             # Retraction copies opaque records; byte views also avoid FP8
             # advanced-indexing restrictions, without decoding/requantizing.

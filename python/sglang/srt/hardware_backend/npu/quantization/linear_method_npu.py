@@ -279,9 +279,8 @@ def npu_w8a8_mxfp8_linear(
     backend on NPU (see ``fp8_utils._dispatch_auto_backend``).
 
     The loading path requantizes block-FP8 weights into the Ascend 950 MXFP8 layout;
-    activations are quantized per call. ``block_size`` is retained for the shared
-    block-FP8 backend interface and ``input_scale`` is unused because activation
-    scales are always dynamic here.
+    activations are quantized per call or supplied as MXFP8 values with a
+    dynamic scale. ``block_size`` is retained for the shared backend interface.
     """
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(
@@ -289,17 +288,22 @@ def npu_w8a8_mxfp8_linear(
         )
 
     original_dtype = input.dtype
-    if original_dtype not in (torch.float16, torch.bfloat16):
-        input = input.to(torch.bfloat16)
-        original_dtype = torch.bfloat16
-
     orig_shape = input.shape
-    input_2d = input.view(-1, orig_shape[-1]).contiguous()
-
-    x_fp8, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
-        input_2d, dst_type=torch.float8_e4m3fn
-    )
     e8m0_dtype = _get_float8_e8m0fnu_dtype()
+    if original_dtype == torch.float8_e4m3fn and input_scale is not None:
+        x_fp8 = input.reshape(-1, orig_shape[-1]).contiguous()
+        x_scale = input_scale.reshape(x_fp8.shape[0], -1, 2)
+        if x_scale.dtype == torch.uint8:
+            x_scale = x_scale.view(e8m0_dtype)
+        original_dtype = torch.bfloat16
+    else:
+        if original_dtype not in (torch.float16, torch.bfloat16):
+            input = input.to(torch.bfloat16)
+            original_dtype = torch.bfloat16
+        input_2d = input.view(-1, orig_shape[-1]).contiguous()
+        x_fp8, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
+            input_2d, dst_type=torch.float8_e4m3fn
+        )
     quant_bias = (
         bias.to(torch.float32)
         if bias is not None and bias.dtype != torch.float32
@@ -379,7 +383,7 @@ class NPUMXFP4W4A8LinearMethod(_NPULinearMethodBase):
             layer,
             params_dtype,
             extra_weight_attrs.get("weight_loader"),
-            lambda: self._quantize_weights(layer),
+            lambda: self.quantize_loaded_weights(layer),
         )
         with torch.device("meta"):
             create_unquantized_linear_weight(
@@ -395,7 +399,7 @@ class NPUMXFP4W4A8LinearMethod(_NPULinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer._npu_online_dense_loader.finish_post_load()
 
-    def _quantize_weights(self, layer: torch.nn.Module) -> None:
+    def quantize_loaded_weights(self, layer: torch.nn.Module) -> None:
         # Online single-level MXFP4 weight quant, then lay the weight out exactly
         # like the offline W4A8 path so the same npu_quant_matmul(x2_dtype=fp4)
         # kernel accepts it. All NPU ops go through torch.ops.npu.* (no torch_npu).
@@ -478,6 +482,37 @@ class NPUMXFP4W4A8LinearMethod(_NPULinearMethodBase):
         # Restore original shape (replace last dim with output features).
         output_shape = list(input_shape[:-1]) + [output.shape[-1]]
         return output.reshape(output_shape)
+
+
+class NPUMXFP4ShortlistLinearMethod(NPUMXFP4W4A8LinearMethod):
+    """Propose draft LM tokens in MXFP4 and rerank them with the BF16 head."""
+
+    def __init__(self, reference_weight: torch.Tensor, shortlist_size: int) -> None:
+        super().__init__()
+        self.reference_weight = reference_weight
+        self.shortlist_size = shortlist_size
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            raise ValueError("The draft shortlist head requires a bias-free projection")
+        if x.numel() == 0:
+            return x.new_empty((*x.shape[:-1], self.reference_weight.shape[0]))
+        logits = super().apply(layer, x)
+        hidden_size = x.shape[-1]
+        rows = x.to(self.reference_weight.dtype).reshape(-1, hidden_size)
+        flat_logits = logits.view(rows.shape[0], -1)
+        ids = flat_logits.topk(self.shortlist_size, sorted=False).indices
+        candidates = self.reference_weight.index_select(0, ids.flatten()).view(
+            rows.shape[0], self.shortlist_size, hidden_size
+        )
+        scores = torch.bmm(candidates, rows.unsqueeze(-1)).squeeze(-1)
+        flat_logits.fill_(float("-inf")).scatter_(1, ids, scores)
+        return logits
 
 
 class NPUMXFP4W4A8OfflineLinearMethod(_NPULinearMethodBase):

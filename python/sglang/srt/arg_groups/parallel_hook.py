@@ -190,8 +190,13 @@ def handle_context_parallelism(server_args: Any):
         )
 
     if view.attn_cp_size != cfg.moe_dp_size:
-        assert cfg.moe_dp_size == 1, (
-            "attn_cp_size != moe_dp_size is only supported when moe_dp_size == 1"
+        full_dp = (
+            view.attn_cp_size == view.ep_size == 1
+            and cfg.moe_dp_size == view.attn_dp_size == cfg.tp_size
+            and view.moe_a2a_backend == "none"
+        )
+        assert cfg.moe_dp_size == 1 or full_dp, (
+            "MoE DP must be 1, match attention CP, or replicate MoE on each attention DP rank"
         )
 
     from sglang.srt.layers.cp.base import init_cp_strategy, is_cp_sharded_padded

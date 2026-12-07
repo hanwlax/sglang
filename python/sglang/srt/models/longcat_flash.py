@@ -31,9 +31,13 @@
 # SOFTWARE.
 
 import concurrent.futures
+import json
 import logging
 import re
-from typing import Iterable, List, Optional, Tuple
+from collections import defaultdict
+from copy import copy
+from pathlib import Path
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -62,6 +66,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.ops import move_rows
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_QUANT_READOUT, NORM_READOUT
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -104,6 +109,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -166,13 +172,18 @@ class LongcatFlashMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = False,
         prefix: str = "",
+        npu_prepack_weights: bool = False,
     ) -> None:
         super().__init__()
+        parallel_group = (
+            "replicated" if get_parallel().moe_dense_tp_size == 1 else None
+        )
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            parallel_group=parallel_group,
             prefix=add_prefix("gate_up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
@@ -181,20 +192,26 @@ class LongcatFlashMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            parallel_group=parallel_group,
             prefix=add_prefix("down_proj", prefix),
         )
+        if _is_npu and npu_prepack_weights:
+            self.gate_up_proj.npu_mxfp8_weight_layout = "nz"
+            self.down_proj.npu_mxfp8_weight_layout = "nd"
         if hidden_act != "silu":
             raise ValueError(
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
 
-    def forward(
-        self,
-        x,
-    ):
+    def forward(self, x, *, fuse_swiglu_mxfp8: bool = False):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if fuse_swiglu_mxfp8 and gate_up.shape[0] > 0:
+            x = torch.ops.npu.npu_swiglu_mx_quant(
+                gate_up, activate_left=True, dst_type=24
+            )
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -263,6 +280,24 @@ class LongcatFlashMoE(nn.Module):
         self.top_k = config.moe_topk
         self.zero_expert_num = config.zero_expert_num
         self.zero_expert_type = config.zero_expert_type
+        self.fixed_moe_routing = getattr(config, "fixed_moe_routing", False)
+        self.register_buffer("reference_router_weight", None, persistent=False)
+        self.register_buffer("reference_router_bias", None, persistent=False)
+        self.register_buffer("reference_compute_ids", None, persistent=False)
+        self.register_buffer("reference_router_high", None, persistent=False)
+        self.register_buffer("reference_router_low", None, persistent=False)
+        if getattr(config, "fixed_moe_reference_router_path", None) and not self.fixed_moe_routing:
+            raise ValueError("Reference router weighting needs fixed local MoE routing")
+        if self.fixed_moe_routing and not (
+            _is_npu
+            and self.zero_expert_num > 0
+            and self.zero_expert_type == "identity"
+            and self.top_k == self.num_experts + self.zero_expert_num
+            and get_parallel().moe_dp_size > 1
+            and get_parallel().moe_ep_size == get_parallel().moe_tp_size == 1
+            and get_moe_a2a_backend().is_none()
+        ):
+            raise ValueError("Fixed LongCat expert routing requires replicated NPU MoE with all experts selected")
         if (
             self.zero_expert_num > 0
             and get_exec().moe.ep_dispatch_algorithm is not None
@@ -308,15 +343,69 @@ class LongcatFlashMoE(nn.Module):
         )
         self.topk.forward = self.topk.forward_native
 
+        if self.fixed_moe_routing:
+            self.register_buffer(
+                "local_expert_ids",
+                torch.arange(
+                    self.num_experts, device=self.router.classifier.weight.device,
+                    dtype=torch.int32,
+                ),
+                persistent=False,
+            )
+
+        if getattr(config, "longcat_moe_mxfp4", False):
+            if not self.fixed_moe_routing or quant_config is None:
+                raise ValueError("LongCat MXFP4 requires fixed NPU expert routing and FP8 weights")
+            quant_config = copy(quant_config)
+            quant_config.longcat_moe_mxfp4 = True
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=self.num_experts,
-            top_k=self.top_k,
+            top_k=self.num_experts if self.fixed_moe_routing else self.top_k,
             layer_id=self.layer_id,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=quant_config,
             prefix=add_prefix("experts", prefix),
         )
+        self.fused_reference_topk = getattr(config, "longcat_npu_fused_reference_topk", False)
+        if self.fused_reference_topk and not (_is_npu and self.fixed_moe_routing):
+            raise ValueError("LongCat fused top-k requires fixed NPU expert routing")
+        if getattr(config, "fixed_moe_static_groups", False):
+            if not (_is_npu and self.fixed_moe_routing and get_moe_a2a_backend().is_none()):
+                raise ValueError("LongCat fixed MoE groups require local NPU expert routing")
+            # Decode and verification send every row to every retained expert.
+            # Small batches can reuse the cumulative group ends across replays.
+            rows = torch.arange(65, dtype=torch.int64, device=self.local_expert_ids.device)
+            experts = torch.arange(1, self.num_experts + 1, dtype=torch.int64, device=rows.device)
+            self.experts.register_buffer(
+                "_ascend_fixed_group_ends", rows[:, None] * experts, persistent=False
+            )
+        if getattr(config, "longcat_npu_fixed_mxfp8_routing", False):
+            if not hasattr(self.experts, "_ascend_fixed_group_ends"):
+                raise ValueError("LongCat fixed MXFP8 routing requires static expert groups")
+            group_ends = self.experts._ascend_fixed_group_ends
+            columns = torch.arange(
+                (group_ends.shape[0] - 1) * self.num_experts,
+                device=self.local_expert_ids.device,
+                dtype=torch.int32,
+            )
+            counts = torch.arange(group_ends.shape[0], device=columns.device, dtype=torch.int32)
+            reverse = columns // self.num_experts + counts[:, None] * (columns % self.num_experts)
+            self.experts.register_buffer("_ascend_fixed_group_reverse", reverse, persistent=False)
+        self.fixed_router_stream = None
+        if getattr(config, "longcat_npu_parallel_fixed_router", False):
+            if not (
+                _is_npu
+                and self.fixed_moe_routing
+                and getattr(config, "parallel_moe_decode", False)
+                and isinstance(self.experts, FusedMoE)
+                and self.experts.moe_ep_size == self.experts.moe_tp_size == 1
+                and not getattr(self.experts, "_dwdp_bound", False)
+                and get_moe_a2a_backend().is_none()
+                and hasattr(self.experts.quant_method, "project_local_experts")
+            ):
+                raise ValueError("LongCat parallel fixed routing requires local NPU expert projection")
+            self.fixed_router_stream = get_stream("longcat_fixed_router")
         self.topk.bind_runner_backend(self.experts.runner_backend)
         self.use_mc2_copy_experts = (
             _is_npu
@@ -327,14 +416,110 @@ class LongcatFlashMoE(nn.Module):
         if self.use_mc2_copy_experts:
             self.experts.dispatcher.enable_mc2_copy_experts(self.zero_expert_num)
 
+    def _fixed_router_weights(self, hidden_states, use_split_router, router_observer):
+        if self.reference_router_weight is None:
+            router_logits = self.router(hidden_states)
+            weights = router_logits.softmax(dim=-1) * self.routed_scaling_factor
+            routed_weights = weights[:, : self.num_experts].contiguous()
+            identity_weight = weights[:, self.num_experts :].sum(
+                dim=-1, keepdim=True
+            )
+        else:
+            # Preserve the compute and identity scale of the original
+            # top-k separately while evaluating only the retained experts.
+            if use_split_router and self.reference_router_high is not None:
+                router_logits = torch.ops.longcat_router_probe.forward(
+                    hidden_states, self.reference_router_high, self.reference_router_low
+                )
+            else:
+                router_logits = torch.nn.functional.linear(
+                    hidden_states.to(self.reference_router_weight.dtype),
+                    self.reference_router_weight,
+                )
+            if self.fused_reference_topk:
+                selected_scores, selected, _ = torch.ops.npu.npu_moe_gating_top_k(
+                    router_logits,
+                    k=self.top_k,
+                    bias=self.reference_router_bias,
+                    norm_type=0,
+                    renorm=0,
+                    routed_scaling_factor=float(self.routed_scaling_factor),
+                )
+            else:
+                scores = router_logits.softmax(dim=-1)
+                selected = (scores + self.reference_router_bias).topk(
+                    self.top_k, dim=-1, sorted=False
+                ).indices
+                selected_scores = scores.gather(1, selected) * self.routed_scaling_factor
+            if router_observer is not None:
+                router_observer(self.layer_id, selected, selected_scores)
+            is_identity = selected >= self.reference_num_experts
+            identity_weight = selected_scores.masked_fill(~is_identity, 0).sum(
+                dim=-1, keepdim=True
+            )
+            compute_weight = selected_scores.masked_fill(is_identity, 0).sum(
+                dim=-1, keepdim=True
+            )
+            if self.reference_compute_ids is None:
+                retained_logits = router_logits[:, : self.num_experts]
+            else:
+                retained_logits = router_logits.index_select(1, self.reference_compute_ids)
+            routed_weights = retained_logits.softmax(dim=-1) * compute_weight
+        identity_output = (hidden_states * identity_weight).to(hidden_states.dtype)
+        return routed_weights, identity_output, router_logits
+
+    def _forward_with_parallel_router(self, hidden_states):
+        from sglang.srt.hardware_backend.npu.moe.routing import npu_moe_finalize_routing
+
+        current_stream = torch.npu.current_stream()
+        router_stream = self.fixed_router_stream
+        router_stream.wait_stream(current_stream)
+        hidden_states.record_stream(router_stream)
+        with torch.npu.stream(router_stream):
+            weights, identity_output, _ = self._fixed_router_weights(hidden_states, True, None)
+            weights = weights.to(hidden_states.dtype)
+        expert_ids = self.local_expert_ids.expand(hidden_states.shape[0], -1).contiguous()
+        expert_output, expanded_rows = self.experts.quant_method.project_local_experts(
+            self.experts, hidden_states, expert_ids
+        )
+        current_stream.wait_stream(router_stream)
+        weights.record_stream(current_stream)
+        identity_output.record_stream(current_stream)
+        contribution = npu_moe_finalize_routing(
+            expert_output, expanded_rows, topk_weights=weights, topk_ids=expert_ids
+        )
+        return contribution, identity_output
+
     def forward(
-        self, hidden_states: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        use_split_router: bool = False,
+        router_observer: Optional[Callable] = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, Optional[torch.Tensor]]:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         zero_expert_result = None
 
         # router_logits: (num_tokens, n_experts)
+        if self.fixed_moe_routing and num_tokens == 0:
+            return hidden_states, None
+        if self.fixed_moe_routing:
+            if (
+                self.fixed_router_stream is not None
+                and use_split_router
+                and router_observer is None
+            ):
+                return self._forward_with_parallel_router(hidden_states)
+            routed_weights, identity_output, router_logits = self._fixed_router_weights(
+                hidden_states, use_split_router, router_observer
+            )
+            routing = StandardTopKOutput(
+                routed_weights,
+                self.local_expert_ids.expand(num_tokens, -1).contiguous(),
+                router_logits,
+            )
+            return self.experts(hidden_states, routing), identity_output
         router_logits = self.router(hidden_states)
         topk_weights, topk_idx, _ = self.topk(
             hidden_states,
@@ -452,10 +637,18 @@ class LongcatFlashDecoderLayer(nn.Module):
                     ),
                     reduce_results=False,
                     prefix=add_prefix(f"mlps.{i}", prefix),
+                    npu_prepack_weights=getattr(config, "longcat_npu_prepack_weights", False),
                 )
                 for i in range(2)
             ]
         )
+
+        if get_parallel().moe_dense_tp_size == 1 and any(
+            mlp.gate_up_proj.output_size_per_partition != 2 * config.intermediate_size
+            or mlp.down_proj.input_size_per_partition != config.intermediate_size
+            for mlp in self.mlps
+        ):
+            raise RuntimeError("LongCat local FFN requires full gate/up and down weights on each rank")
 
         self.mlp = LongcatFlashMoE(
             layer_id=self.layer_id,
@@ -464,6 +657,46 @@ class LongcatFlashDecoderLayer(nn.Module):
             prefix=add_prefix("mlp", prefix),
         )
 
+        self.moe_decode_stream = None
+        if getattr(config, "parallel_moe_decode", False):
+            if not self.mlp.fixed_moe_routing:
+                raise ValueError("Concurrent LongCat MoE decode requires local fixed expert routing")
+            self.moe_decode_stream = get_stream("longcat_moe_decode")
+            cube_limit = getattr(config, "longcat_npu_moe_stream_cube_limit", None)
+            if cube_limit is not None:
+                if not _is_npu or not isinstance(cube_limit, int) or cube_limit <= 0:
+                    raise ValueError("LongCat MoE stream limits require a positive NPU cube count")
+                torch.npu.set_stream_limit(self.moe_decode_stream, cube_limit, 2 * cube_limit)
+
+        self.fuse_mla_mxfp8 = getattr(config, "longcat_npu_fuse_mla_mxfp8", False)
+        if self.fuse_mla_mxfp8:
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                is_mla_preprocess_enabled,
+            )
+
+            if not (
+                _is_npu and get_parallel().attn_tp_size == 1 and is_mla_preprocess_enabled()
+            ):
+                raise ValueError("LongCat fused MLA quantization requires local NPU MLAProlog")
+
+        self.fuse_ffn_mxfp8 = getattr(config, "longcat_npu_fuse_ffn_mxfp8", False)
+        if self.fuse_ffn_mxfp8:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_w8a8_mxfp8_linear,
+            )
+
+            if not (
+                _is_npu
+                and get_parallel().moe_dense_tp_size == 1
+                and all(
+                    getattr(linear.quant_method, "w8a8_block_fp8_linear", None)
+                    is npu_w8a8_mxfp8_linear
+                    for mlp in self.mlps
+                    for linear in (mlp.gate_up_proj, mlp.down_proj)
+                )
+            ):
+                raise ValueError("LongCat fused FFN quantization requires local NPU MXFP8 FFNs")
+        second_ffn_read = NORM_QUANT_READOUT if self.fuse_ffn_mxfp8 else NORM_READOUT
         self.attn_boundary, self.moe_boundary = append_stages(
             (
                 declare_attn(),
@@ -487,7 +720,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     {"qkv_latent_func": self.self_attn[1].prepare_qkv_latent},
                 ),
                 (
-                    declare_ffn(),
+                    declare_ffn(read=second_ffn_read),
                     self.post_attention_layernorm[1],
                 ),
                 prepared_from=self.moe_boundary.declaration,
@@ -501,10 +734,14 @@ class LongcatFlashDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         prev_topk_indices: Optional[torch.Tensor],
+        router_observer: Optional[Callable] = None,
     ) -> torch.Tensor:
         # first_attn
-        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.attn_boundary, self.self_attn[0], hidden_states,
+            forward_batch, prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[0](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -520,16 +757,21 @@ class LongcatFlashDecoderLayer(nn.Module):
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
-        moe_hidden_states = self.mlp(hidden_states.clone())
-        if _is_npu:
-            moe_hidden_states, zero_expert_result = moe_hidden_states
-        moe_hidden_states = self.moe_boundary.branch_output(
-            moe_hidden_states, forward_batch
+        moe_input = hidden_states.clone()
+        moe_stream = self.moe_decode_stream
+        parallel_moe = moe_stream is not None and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
         )
-        if _is_npu and zero_expert_result is not None:
-            # Add identity after the expert sum, on the same output token rows.
-            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
-            moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
+        if parallel_moe:
+            main_stream = torch.npu.current_stream()
+            moe_stream.wait_stream(main_stream)
+            moe_input.record_stream(moe_stream)
+            with torch.npu.stream(moe_stream):
+                moe_output = self.mlp(moe_input, use_split_router=True)
+        else:
+            moe_output = self.mlp(moe_input, router_observer=router_observer)
+            moe_hidden_states = self._finish_moe_branch(moe_output, forward_batch)
 
         hidden_states, prev_topk_indices = self.forward_mlp(
             hidden_states,
@@ -538,6 +780,12 @@ class LongcatFlashDecoderLayer(nn.Module):
             zero_allocator,
             prev_topk_indices,
         )
+        if parallel_moe:
+            main_stream.wait_stream(moe_stream)
+            for contribution in moe_output:
+                if contribution is not None:
+                    contribution.record_stream(main_stream)
+            moe_hidden_states = self._finish_moe_branch(moe_output, forward_batch)
 
         hidden_states = self.moe_boundary.merge_branch(
             moe_hidden_states,
@@ -547,6 +795,31 @@ class LongcatFlashDecoderLayer(nn.Module):
         )
         return hidden_states, prev_topk_indices
 
+    def _prepare_attention(
+        self, boundary, attention, hidden_states, forward_batch, prev_topk_indices
+    ):
+        quant_format = ""
+        if (
+            self.fuse_mla_mxfp8
+            and forward_batch.forward_mode.is_target_verify()
+            and attention.skip_topk
+            and prev_topk_indices is not None
+            and boundary.reads_quantized(forward_batch)
+        ):
+            # This attention reuses sparse indices, so only MLAProlog reads the norm.
+            quant_format = "npu_mxfp8"
+        return boundary.prepare(hidden_states, forward_batch, quant_format=quant_format)
+
+    def _finish_moe_branch(self, moe_output, forward_batch):
+        if _is_npu:
+            moe_output, identity_output = moe_output
+        contribution = self.moe_boundary.branch_output(moe_output, forward_batch)
+        if _is_npu and identity_output is not None:
+            # Add identity after the expert sum, on the same output token rows.
+            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
+            contribution += move_rows(identity_output, rows, to, forward_batch)
+        return contribution
+
     def forward_mlp(
         self,
         hidden_states,
@@ -555,16 +828,25 @@ class LongcatFlashDecoderLayer(nn.Module):
         zero_allocator,
         prev_topk_indices,
     ):
+        fuse_ffn_mxfp8 = self.fuse_ffn_mxfp8 and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
         # first_mlp, on the input the MoE's boundary read
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
-        hidden_states = self.mlps[0](hidden_states)
+        hidden_states = self.mlps[0](
+            hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8
+        )
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
-        hidden_states = self.second_attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.second_attn_boundary, self.self_attn[1], hidden_states,
+            forward_batch, prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[1](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -579,8 +861,17 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         # second_mlp
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
-        hidden_states = self.mlps[1](hidden_states)
+        quant_format = (
+            "npu_mxfp8"
+            if fuse_ffn_mxfp8 and self.second_ffn_boundary.reads_quantized(forward_batch)
+            else ""
+        )
+        hidden_states = self.second_ffn_boundary.prepare(
+            hidden_states, forward_batch, quant_format=quant_format
+        )
+        hidden_states = self.mlps[1](
+            hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8
+        )
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states, prev_topk_indices
@@ -607,6 +898,9 @@ class LongcatFlashModel(nn.Module):
                 over_embedding_k=config.ngram_embedding_k,
                 over_embedding_n=config.ngram_embedding_n,
                 eos_token_id=config.eos_token_id,
+                shard_oe_across_dp=getattr(config, "shard_oe_across_dp", False),
+                host_mapped_oe=getattr(config, "host_mapped_oe", False),
+                shared_host_oe=getattr(config, "shared_host_oe", False),
             )
         else:
             self.use_ngram_embedding = False
@@ -636,6 +930,54 @@ class LongcatFlashModel(nn.Module):
             )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers_to_capture = []
+        self.reuse_npu_mla_inputs = _is_npu and getattr(
+            config, "longcat_npu_reuse_mla_inputs", False
+        )
+        self.npu_lsa_v2_diagnostics = getattr(config, "longcat_npu_lsa_v2_diagnostics", False)
+        self.npu_lsa_v2_sort_scores = None
+        exact_lsa_library = getattr(config, "longcat_npu_lsa_v2_exact_library", None)
+        self.npu_lsa_v2_exact_topk = 0
+        self.npu_lsa_v2_exact_restore = False
+        self.npu_lsa_v2_device_metadata = False
+        self.npu_lsa_v2_rescore = getattr(config, "longcat_npu_lsa_v2_rescore", False)
+        self.npu_lsa_canonical_order = getattr(config, "longcat_npu_lsa_canonical_order", False)
+        lsa_v2_library = getattr(config, "longcat_npu_lsa_v2_library", None)
+        if lsa_v2_library:
+            if not (_is_npu and self.reuse_npu_mla_inputs and get_parallel().attn_tp_size == 1):
+                raise ValueError("LongCat Lightning Indexer V2 requires local NPU MLA verify metadata")
+            torch.ops.load_library(lsa_v2_library)
+            self.npu_lsa_v2_sort_scores = getattr(config, "longcat_npu_lsa_v2_sort_scores", False)
+        if exact_lsa_library:
+            if not (lsa_v2_library and self.npu_lsa_v2_sort_scores and not self.npu_lsa_v2_rescore):
+                raise ValueError("Exact LongCat LSA requires V2 metadata and score sorting")
+            self.npu_lsa_v2_exact_topk = getattr(config, "longcat_npu_lsa_v2_exact_topk", 1024)
+            if self.npu_lsa_v2_exact_topk not in (1024, 1536):
+                raise ValueError("Exact LongCat LSA requires a 1024 or 1536 shortlist")
+            torch.ops.load_library(exact_lsa_library)
+            self.npu_lsa_v2_device_metadata = getattr(config, "longcat_npu_lsa_v2_device_metadata", False)
+            self.npu_lsa_v2_exact_restore = getattr(config, "longcat_npu_lsa_v2_exact_restore", False)
+            if self.npu_lsa_v2_exact_restore and self.npu_lsa_v2_exact_topk != 1024:
+                raise ValueError("LongCat LSA fused restore requires 1024 history candidates")
+        calibration_dir = getattr(config, "longcat_router_calibration_dir", None)
+        self.router_calibration_dir = Path(calibration_dir) if calibration_dir else None
+        self.router_calibration = {}
+
+    def _record_selected_router(self, layer_id, selected, scores):
+        experts = selected.cpu().flatten().to(torch.int64)
+        contribution = torch.bincount(
+            experts, weights=scores.cpu().flatten().to(torch.float64), minlength=896
+        )
+        total = self.router_calibration.get(layer_id)
+        self.router_calibration[layer_id] = contribution if total is None else total + contribution
+
+    def _save_router_calibration(self):
+        rank = get_parallel().attn_dp_rank
+        result = self.router_calibration_dir / f"rank-{rank}.json"
+        temporary = result.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            layer_id: counts.tolist() for layer_id, counts in self.router_calibration.items()
+        }))
+        temporary.replace(result)
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -666,20 +1008,45 @@ class LongcatFlashModel(nn.Module):
 
         aux_hidden_states = []
         topk_indices = None
-        for i in range(total_num_layers):
-            if i in self.layers_to_capture:
-                aux_hidden_states.append(
-                    residual_batch.snapshot(hidden_states, forward_batch)
-                )
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                layer = self.layers[i]
-                hidden_states, topk_indices = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    topk_indices,
-                )
+        calibrating = (
+            self.router_calibration_dir is not None
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and (self.router_calibration_dir / "enable").is_file()
+        )
+        router_observer = self._record_selected_router if calibrating else None
+        mla_inputs = (
+            {
+                "lsa_v2_sort_scores": self.npu_lsa_v2_sort_scores,
+                "lsa_v2_rescore": self.npu_lsa_v2_rescore,
+                "lsa_v2_exact_topk": self.npu_lsa_v2_exact_topk,
+                "lsa_v2_exact_restore": self.npu_lsa_v2_exact_restore,
+                "lsa_v2_device_metadata": self.npu_lsa_v2_device_metadata,
+                "lsa_v2_diagnostics": self.npu_lsa_v2_diagnostics,
+                "lsa_canonical_order": self.npu_lsa_canonical_order,
+            }
+            if self.reuse_npu_mla_inputs and forward_batch.forward_mode.is_target_verify()
+            else None
+        )
+        with get_forward().scoped(npu_mla_forward_inputs=mla_inputs):
+            for i in range(total_num_layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(
+                        residual_batch.snapshot(hidden_states, forward_batch)
+                    )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    layer = self.layers[i]
+                    hidden_states, topk_indices = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        topk_indices,
+                        router_observer,
+                    )
+
+        if calibrating and self.router_calibration:
+            self._save_router_calibration()
 
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
@@ -880,9 +1247,12 @@ class LongcatFlashForCausalLM(nn.Module):
                         self_attn.w_kc,
                         w_kc.transpose(1, 2).contiguous().transpose(1, 2),
                     )
-                    self_attn.w_vc = bind_or_assign(
-                        self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-                    )
+                    if _is_npu and getattr(self.config, "longcat_npu_prepack_weights", False):
+                        # CANN can read this value projection directly without a per-step transpose.
+                        w_vc = w_vc.transpose(1, 2).contiguous()
+                    else:
+                        w_vc = w_vc.contiguous().transpose(1, 2)
+                    self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                     if (
                         hasattr(self_attn.kv_b_proj, "weight_scale")
                         and self_attn.w_scale is None
@@ -973,6 +1343,9 @@ class LongcatFlashForCausalLM(nn.Module):
                     requant_weight_ue8m0_inplace(w[0], w[1], weight_block_size)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        self.reference_compute_selection = self._reference_compute_selection()
+        if self.reference_compute_selection is not None:
+            weights = self._replace_compute_experts(weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("gate_up_proj", "gate_proj", 0),
@@ -1163,7 +1536,104 @@ class LongcatFlashForCausalLM(nn.Module):
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        if self.use_ngram_embedding:
+            self.model.embed_tokens.finalize_shared_host_oe()
         self.post_load_weights(weight_names=weight_names)
+        reference_path = getattr(self.config, "fixed_moe_reference_router_path", None)
+        if reference_path:
+            self._load_reference_routers(Path(reference_path))
+
+    def _reference_compute_selection(self):
+        manifest = getattr(self.config, "longcat_compute_expert_selection", None)
+        if manifest is None:
+            return None
+        if not (
+            getattr(self.config, "fixed_moe_routing", False)
+            and getattr(self.config, "fixed_moe_reference_router_path", None)
+        ):
+            raise ValueError("LongCat reselected experts require the original reference router")
+        data = json.loads(Path(manifest).read_bytes())
+        selection = {int(layer): ids for layer, ids in data["layers"].items()}
+        if sorted(selection) != list(range(self.config.num_hidden_layers)):
+            raise ValueError("LongCat expert selection must cover every decoder layer")
+        if any(
+            len(ids) != self.config.n_routed_experts
+            or len(set(ids)) != len(ids)
+            or any(not isinstance(i, int) or not 0 <= i < 768 for i in ids)
+            for ids in selection.values()
+        ):
+            raise ValueError("Invalid LongCat compute expert selection")
+        return selection
+
+    def _replace_compute_experts(self, weights):
+        from safetensors import safe_open
+
+        for name, tensor in weights:
+            if ".mlp.experts." not in name:
+                yield name, tensor
+        source = Path(self.config.fixed_moe_reference_router_path)
+        index = json.loads((source / "model.safetensors.index.json").read_bytes())["weight_map"]
+        shards = defaultdict(list)
+        for layer, selected in self.reference_compute_selection.items():
+            for local, original in enumerate(selected):
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    for tensor in ("weight", "weight_scale_inv"):
+                        prefix = f"model.layers.{layer}.mlp.experts."
+                        suffix = f".{projection}.{tensor}"
+                        original_name = f"{prefix}{original}{suffix}"
+                        shards[index[original_name]].append((original_name, f"{prefix}{local}{suffix}"))
+        for shard, tensors in shards.items():
+            with safe_open(source / shard, framework="pt", device="cpu") as checkpoint:
+                for original_name, local_name in tensors:
+                    yield local_name, checkpoint.get_tensor(original_name)
+
+    def _load_reference_routers(self, path: Path) -> None:
+        from safetensors import safe_open
+
+        source = json.loads((path / "config.json").read_text())
+        index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+        num_experts = source["n_routed_experts"]
+        total_experts = num_experts + source["zero_expert_num"]
+        if (
+            source["moe_topk"] != self.config.moe_topk
+            or source.get("router_bias")
+            or source["zero_expert_type"] != "identity"
+            or num_experts < self.config.n_routed_experts
+        ):
+            raise ValueError("Incompatible LongCat reference routing configuration")
+
+        split_router_path = getattr(self.config, "longcat_npu_split_router_library", None)
+        if split_router_path:
+            if not _is_npu or not getattr(self.config, "parallel_moe_decode", False):
+                raise ValueError("LongCat split router weights require concurrent NPU MoE")
+            torch.ops.load_library(split_router_path)
+
+        for layer_idx, layer in enumerate(self.model.layers):
+            router = layer.mlp
+            prefix = f"model.layers.{layer_idx}.mlp.router."
+            tensors = []
+            for suffix in ("classifier.weight", "e_score_correction_bias"):
+                key = prefix + suffix
+                with safe_open(path / index[key], framework="pt", device="cpu") as shard:
+                    tensors.append(shard.get_tensor(key))
+            weight, bias = tensors
+            if weight.shape != (total_experts, self.config.hidden_size) or bias.shape != (total_experts,):
+                raise ValueError(f"Unexpected reference router shape in layer {layer_idx}")
+            target = router.router.classifier.weight
+            router.reference_router_weight = weight.to(target)
+            router.reference_router_bias = bias.to(target)
+            if self.reference_compute_selection is not None:
+                router.reference_compute_ids = torch.tensor(
+                    self.reference_compute_selection[layer_idx], dtype=torch.int32, device=target.device
+                )
+            if split_router_path:
+                fp32_weight = router.reference_router_weight
+                high = fp32_weight.to(torch.bfloat16)
+                low = ((fp32_weight - high.float()) * 256).to(torch.bfloat16)
+                router.reference_router_high = high.T.contiguous()
+                router.reference_router_low = low.T.contiguous()
+            router.reference_num_experts = num_experts
+        logger.info("Loaded original LongCat MoE routing weights from %s", path)
 
     def get_embed_and_head(self):
         embed_tokens = self.model.embed_tokens

@@ -10,7 +10,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_forward
 from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
@@ -137,6 +137,21 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             if all(isinstance(kernel, method) for kernel in kernels):
                 self.weight_quant_mode = mode
                 break
+        if self.weight_quant_mode is None and self.is_npu_arch35:
+            # Block-FP8 checkpoints can be converted to the same MXFP8 layout
+            # after loading while retaining their Fp8LinearMethod wrappers.
+            def has_mxfp8_layout(layer):
+                scale = getattr(layer, "weight_scale_inv", None)
+                return (
+                    layer.weight.dtype == torch.float8_e4m3fn
+                    and scale is not None
+                    and scale.ndim == 3
+                    and scale.shape[-1] == 2
+                    and scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+                )
+
+            if all(has_mxfp8_layout(layer) for layer in (self.qkv_a_proj, self.q_b_proj)):
+                self.weight_quant_mode = 3
         if self.weight_quant_mode is None and self.qkv_a_proj.weight.dtype in (
             torch.float16,
             torch.bfloat16,
@@ -574,12 +589,25 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         if not self.has_preprocess_weights:
             self.mlaprolog_preprocess_weight()
             self.has_preprocess_weights = True
+        inputs = get_forward().npu_mla_forward_inputs
         if self.no_rope_mlaprolog is not None:
-            self.cos = self.sin = None
+            cos = sin = None
+        elif inputs is None:
+            cos, sin = self.get_sin_cos(positions)
         else:
-            self.cos, self.sin = self.get_sin_cos(positions)
-        k_cache, v_cache, slot_mapping = self.get_kv_cache_and_cache_idx(forward_batch)
+            rope_key = (self.rotary_emb, positions)
+            if rope_key not in inputs:
+                inputs[rope_key] = self.get_sin_cos(positions)
+            cos, sin = inputs[rope_key]
         pool = get_token_to_kv_pool()
+        k_cache, v_cache = pool.get_kv_buffer(self.layer_id)
+        cache_locs = forward_batch.out_cache_loc
+        if inputs is None:
+            slot_mapping = cache_locs.to(torch.int32).to(torch.int64)
+        else:
+            if cache_locs not in inputs:
+                inputs[cache_locs] = cache_locs.to(torch.int32).to(torch.int64)
+            slot_mapping = inputs[cache_locs]
         packed = pool.dsa_kv_cache_store_fp8
         if packed and self.weight_quant_mode != 3:
             raise RuntimeError(
@@ -587,7 +615,12 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
                 "use BF16 draft KV for BF16 draft weights"
             )
         token_x = hidden_states
-        if self.weight_quant_mode == 2:
+        if isinstance(hidden_states, tuple):
+            if self.weight_quant_mode != 3:
+                raise ValueError("Prequantized MLAProlog input requires MXFP8 weights")
+            token_x, token_x_scale = hidden_states
+            token_x_scale = token_x_scale.contiguous().reshape(token_x.shape[0], -1)
+        elif self.weight_quant_mode == 2:
             if any(
                 t.dtype != torch.bfloat16
                 for t in (hidden_states, k_cache, v_cache, self.w_kc)
@@ -615,11 +648,11 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             "weight_dkv_kr": self.kv_a_proj_weight,
             "rmsnorm_gamma_cq": self.q_a_layernorm.weight,
             "rmsnorm_gamma_ckv": self.kv_a_layernorm.weight,
-            "rope_sin": self.sin,
-            "rope_cos": self.cos,
+            "rope_sin": sin,
+            "rope_cos": cos,
             "kv_cache": k_cache,
             "kr_cache": v_cache,
-            "cache_index": slot_mapping.to(dtype=torch.int64),
+            "cache_index": slot_mapping,
             "rmsnorm_epsilon_cq": self.q_a_layernorm.variance_epsilon,
             "rmsnorm_epsilon_ckv": self.kv_a_layernorm.variance_epsilon,
             "cache_mode": "PA_BSND" if packed or not is_fia_nz() else "PA_NZ",

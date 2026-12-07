@@ -14,6 +14,7 @@ from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
     require_mlp_tp_gather,
+    uses_independent_dp_scheduler,
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -738,7 +739,9 @@ def prepare_mlp_sync_batch_raw(
     # Decide whether to emit idle batch
     if skip_all_gather:
         # Skip idle batch when attn-dp=1 (and always under DWDP: ranks run independently)
-        need_idle_batch = not dwdp and num_dp_ranks > 1
+        need_idle_batch = (
+            not dwdp and num_dp_ranks > 1 and not uses_independent_dp_scheduler()
+        )
     else:
         need_idle_batch = max(mlp_sync_info.global_num_tokens) > 0
 

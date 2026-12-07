@@ -1841,7 +1841,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ) -> SpecRuntimeState:
         """Build a SpecRuntimeState for the given step configuration."""
         tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        # Existing Ascend captures own events that the allocator cannot
+        # independently synchronize while capturing the next step configuration.
+        empty_cache = self.device != "npu"
+        before_mem = get_available_gpu_memory(
+            self.device, self.gpu_id, empty_cache=empty_cache
+        )
 
         with self._override_worker_state(
             speculative_num_steps,
@@ -1877,7 +1882,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
             if TargetGraphRunnerCls is not None:
                 target_graph_before_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
+                    self.device, self.gpu_id, empty_cache=empty_cache
                 )
                 target_graph_tic = time.perf_counter()
                 target_graph_runner = TargetGraphRunnerCls(
@@ -1887,7 +1892,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     speculative_num_draft_tokens=speculative_num_draft_tokens,
                 )
                 target_graph_after_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
+                    self.device, self.gpu_id, empty_cache=empty_cache
                 )
                 target_graph_time = time.perf_counter() - target_graph_tic
                 self._additional_graph_memory_usage["target_verify"] = (
@@ -1911,7 +1916,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
             )
 
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        after_mem = get_available_gpu_memory(
+            self.device, self.gpu_id, empty_cache=empty_cache
+        )
         log_info_on_rank0(
             logger,
             f"Built adaptive runtime state steps={speculative_num_steps}: "

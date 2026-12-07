@@ -64,6 +64,9 @@ class EagleDraftWorkerBase(ABC):
     def __init__(self) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
+        self._topk1_chain_buffers: dict[
+            tuple[int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
 
     @abstractmethod
     def draft():
@@ -128,7 +131,6 @@ class EagleDraftWorkerBase(ABC):
             f"got {self.speculative_num_draft_tokens} and {self.speculative_num_steps}"
         )
         num_steps = self.speculative_num_steps
-        sa = self.server_args
         decode_max_bs = (
             get_exec().graph.cuda_graph_config.decode.max_bs
             if get_exec().graph.cuda_graph_config is not None
@@ -139,15 +141,21 @@ class EagleDraftWorkerBase(ABC):
             get_schedule().max_running_requests or 0,
             1,
         )
-        # A single-step chain has no parent entries (slow path drops the last
-        # step). repeat (not expand): the kernel reads these as contiguous.
-        parent_width = num_steps if num_steps > 1 else 0
-        self._topk1_parents_prealloc = torch.arange(
-            -1, parent_width - 1, dtype=torch.long, device=self.device
-        ).repeat(max_bs, 1)
-        self._topk1_score_indices_prealloc = torch.arange(
-            num_steps, dtype=torch.long, device=self.device
-        ).repeat(max_bs, 1)
+        shape = (num_steps, max_bs)
+        buffers = self._topk1_chain_buffers.get(shape)
+        if buffers is None:
+            # Keep the captured tensors alive and reuse them when adaptive
+            # decoding returns to a previously captured shape.
+            parent_width = num_steps if num_steps > 1 else 0
+            parents = torch.arange(
+                -1, parent_width - 1, dtype=torch.long, device=self.device
+            ).repeat(max_bs, 1)
+            score_indices = torch.arange(
+                num_steps, dtype=torch.long, device=self.device
+            ).repeat(max_bs, 1)
+            buffers = (parents, score_indices)
+            self._topk1_chain_buffers[shape] = buffers
+        self._topk1_parents_prealloc, self._topk1_score_indices_prealloc = buffers
 
 
 class BaseSpecWorker(ABC):

@@ -32,6 +32,7 @@
 
 import concurrent.futures
 import logging
+from contextlib import nullcontext
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -79,7 +80,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.longcat_flash import LongcatFlashForCausalLM, LongcatFlashMLP
 from sglang.srt.models.utils import bind_or_assign
-from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
     cpu_has_amx_support,
@@ -165,6 +166,7 @@ class LongcatFlashDenseDecoderLayer(nn.Module):
             quant_config=quant_config,
             reduce_results=False,
             prefix=add_prefix(f"mlps", prefix),
+            npu_prepack_weights=getattr(config, "longcat_npu_prepack_weights", False),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -218,6 +220,9 @@ class LongcatFlashModelNextN(nn.Module):
     ) -> None:
         super().__init__()
         self.vocab_size = config.vocab_size
+        self.npu_lsa_canonical_order = _is_npu and getattr(
+            config, "longcat_npu_lsa_canonical_order", False
+        )
         if _is_npu:
             config.index_share_for_mtp_iteration = getattr(
                 config,
@@ -289,7 +294,20 @@ class LongcatFlashModelNextN(nn.Module):
 
         residual_batch.start(forward_batch)
         index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
-        with get_global_expert_distribution_recorder().disable_this_region():
+        lsa_inputs = (
+            {"lsa_canonical_order": True}
+            if self.npu_lsa_canonical_order and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            else None
+        )
+        lsa_context = (
+            get_forward().scoped(npu_mla_forward_inputs=lsa_inputs)
+            if lsa_inputs is not None
+            else nullcontext()
+        )
+        with lsa_context, get_global_expert_distribution_recorder().disable_this_region():
             hidden_states, topk_indices = self.decoder(
                 positions,
                 hidden_states,
@@ -331,6 +349,7 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
+        self.draft_prefix_lm_head = None
 
     @torch.no_grad()
     def forward(
@@ -340,9 +359,85 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         hidden_states = self.model(input_ids, positions, forward_batch)
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        lm_head = self.lm_head
+        if self.draft_prefix_lm_head is not None and forward_batch.forward_mode.is_decode():
+            # Prefix columns already carry their original token IDs.
+            lm_head = self.draft_prefix_lm_head
+        return self.logits_processor(input_ids, hidden_states, lm_head, forward_batch)
+
+    def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+        shortlist_size = getattr(self.config, "longcat_nextn_mxfp4_shortlist_size", 0)
+        prefix_size = getattr(self.config, "longcat_nextn_draft_vocab_prefix", 0)
+        use_mxfp8 = getattr(self.config, "nextn_mxfp8_lm_head", False)
+        if not (shortlist_size or prefix_size or use_mxfp8):
+            return
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            NPUMXFP4ShortlistLinearMethod,
+            NPUMXFP8LinearMethod,
         )
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35() or target_lm_head.weight.dtype != torch.bfloat16:
+            raise ValueError("LongCat NEXTN quantized LM head requires a BF16 target head on Ascend 950")
+
+        if prefix_size:
+            vocab_size = self.config.vocab_size
+            if (
+                not isinstance(prefix_size, int)
+                or not 0 < prefix_size < vocab_size
+                or prefix_size % 64
+                or target_lm_head.weight.shape[0] != vocab_size
+                or not get_parallel().enable_dp_lm_head
+                or get_parallel().attn_tp_size != 1
+                or get_spec().speculative_eagle_topk != 1
+                or get_spec().speculative_use_rejection_sampling
+                or not use_mxfp8
+                or shortlist_size
+            ):
+                raise ValueError(
+                    "LongCat draft vocabulary prefix requires local full-vocabulary MXFP8 "
+                    "heads, topk=1 target-only verification, and a 64-aligned prefix"
+                )
+            from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+                prepack_npu_mxfp8_linear_weights,
+            )
+
+            prefix_head = nn.Module()
+            prefix_head.weight = nn.Parameter(
+                target_lm_head.weight[:prefix_size].detach(), requires_grad=False
+            )
+            prefix_method = NPUMXFP8LinearMethod()
+            prefix_method.process_weights_after_loading(prefix_head)
+            prepack_npu_mxfp8_linear_weights(prefix_head, use_nz=True)
+            prefix_head.quant_method = prefix_method
+            self.draft_prefix_lm_head = prefix_head
+            logger.info(
+                "LongCat NEXTN decode proposes from %s of %s token IDs",
+                prefix_size,
+                vocab_size,
+            )
+
+        # The draft shares the target Parameter until this point. The online
+        # quantizer replaces the draft's parameter without mutating its source.
+        if shortlist_size:
+            if not isinstance(shortlist_size, int) or not (
+                1 <= shortlist_size <= target_lm_head.weight.shape[0]
+            ):
+                raise ValueError("LongCat NEXTN shortlist size must fit the full vocabulary")
+            quant_method = NPUMXFP4ShortlistLinearMethod(target_lm_head.weight, shortlist_size)
+            quant_method.quantize_loaded_weights(self.lm_head)
+            self.lm_head.quant_method = quant_method
+            return
+        quant_method = NPUMXFP8LinearMethod()
+        quant_method.process_weights_after_loading(self.lm_head)
+        if getattr(self.config, "longcat_npu_prepack_weights", False):
+            from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+                prepack_npu_mxfp8_linear_weights,
+            )
+
+            prepack_npu_mxfp8_linear_weights(self.lm_head, use_nz=True)
+        self.lm_head.quant_method = quant_method
+        logger.info("Quantized the full LongCat NEXTN LM head to MXFP8")
 
     def post_load_weights(self):
         self_attn = self.model.decoder.self_attn
@@ -452,9 +547,12 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
             self_attn.w_kc = bind_or_assign(
                 self_attn.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
             )
-            self_attn.w_vc = bind_or_assign(
-                self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-            )
+            if _is_npu and getattr(self.config, "longcat_npu_prepack_weights", False):
+                # CANN can read this value projection directly without a per-step transpose.
+                w_vc = w_vc.transpose(1, 2).contiguous()
+            else:
+                w_vc = w_vc.contiguous().transpose(1, 2)
+            self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
             if (
                 hasattr(self_attn.kv_b_proj, "weight_scale")
                 and self_attn.w_scale is None
