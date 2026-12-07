@@ -169,6 +169,7 @@ class LongcatFlashDenseDecoderLayer(nn.Module):
             reduce_results=False,
             prefix=add_prefix(f"mlps", prefix),
             npu_prepack_weights=getattr(config, "longcat_npu_prepack_weights", False),
+            npu_down_proj_nz=getattr(config, "longcat_npu_down_proj_nz", False),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(

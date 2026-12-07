@@ -173,6 +173,7 @@ class LongcatFlashMLP(nn.Module):
         reduce_results: bool = False,
         prefix: str = "",
         npu_prepack_weights: bool = False,
+        npu_down_proj_nz: bool = False,
     ) -> None:
         super().__init__()
         parallel_group = (
@@ -197,7 +198,7 @@ class LongcatFlashMLP(nn.Module):
         )
         if _is_npu and npu_prepack_weights:
             self.gate_up_proj.npu_mxfp8_weight_layout = "nz"
-            self.down_proj.npu_mxfp8_weight_layout = "nd"
+            self.down_proj.npu_mxfp8_weight_layout = "nz" if npu_down_proj_nz else "nd"
         if hidden_act != "silu":
             raise ValueError(
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
@@ -638,6 +639,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     reduce_results=False,
                     prefix=add_prefix(f"mlps.{i}", prefix),
                     npu_prepack_weights=getattr(config, "longcat_npu_prepack_weights", False),
+                    npu_down_proj_nz=getattr(config, "longcat_npu_down_proj_nz", False),
                 )
                 for i in range(2)
             ]
