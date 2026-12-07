@@ -31,8 +31,10 @@
 # SOFTWARE.
 
 import concurrent.futures
+import json
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -350,6 +352,7 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
         )
         self.logits_processor = LogitsProcessor(config)
         self.draft_prefix_lm_head = None
+        self.register_buffer("draft_vocab_ids", None, persistent=False)
 
     @torch.no_grad()
     def forward(
@@ -361,9 +364,17 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
         hidden_states = self.model(input_ids, positions, forward_batch)
         lm_head = self.lm_head
         if self.draft_prefix_lm_head is not None and forward_batch.forward_mode.is_decode():
-            # Prefix columns already carry their original token IDs.
             lm_head = self.draft_prefix_lm_head
-        return self.logits_processor(input_ids, hidden_states, lm_head, forward_batch)
+        output = self.logits_processor(input_ids, hidden_states, lm_head, forward_batch)
+        if self.draft_vocab_ids is not None and lm_head is self.draft_prefix_lm_head:
+            # The greedy worker consumes token IDs in the target vocabulary.
+            if getattr(self.config, "longcat_nextn_remap_draft_argmax", False):
+                output.draft_vocab_tokens = self.draft_vocab_ids
+            else:
+                scores = output.next_token_logits
+                expanded = scores.new_full((scores.shape[0], self.config.vocab_size), -torch.inf)
+                output.next_token_logits = expanded.index_copy_(1, self.draft_vocab_ids, scores)
+        return output
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         shortlist_size = getattr(self.config, "longcat_nextn_mxfp4_shortlist_size", 0)
@@ -402,9 +413,22 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
                 prepack_npu_mxfp8_linear_weights,
             )
 
+            token_ids_path = getattr(self.config, "longcat_nextn_draft_vocab_ids", None)
+            if token_ids_path:
+                ids = json.loads(Path(token_ids_path).read_text(encoding="utf-8"))
+                if (
+                    not isinstance(ids, list)
+                    or len(ids) != prefix_size
+                    or any(type(token) is not int or not 0 <= token < vocab_size for token in ids)
+                    or ids != sorted(set(ids))
+                ):
+                    raise ValueError("Expected a sorted, unique list of draft vocabulary IDs")
+                self.draft_vocab_ids = torch.tensor(ids, dtype=torch.long, device=target_lm_head.weight.device)
             prefix_head = nn.Module()
             prefix_head.weight = nn.Parameter(
-                target_lm_head.weight[:prefix_size].detach(), requires_grad=False
+                (target_lm_head.weight[:prefix_size] if self.draft_vocab_ids is None
+                 else target_lm_head.weight.index_select(0, self.draft_vocab_ids)).detach(),
+                requires_grad=False,
             )
             prefix_method = NPUMXFP8LinearMethod()
             prefix_method.process_weights_after_loading(prefix_head)

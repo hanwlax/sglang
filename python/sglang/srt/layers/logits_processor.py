@@ -277,6 +277,9 @@ class LogitsProcessorOutput:
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
 
+    # Sorted original token IDs for compact greedy draft logits, when provided.
+    draft_vocab_tokens: Optional[torch.Tensor] = dataclasses.field(default=None, kw_only=True)
+
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
     # (--enable-return-aux-hidden-states).

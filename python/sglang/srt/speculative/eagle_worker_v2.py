@@ -904,7 +904,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits_output.next_token_logits.shape[-1],
                     f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
                 )
-                if self.hot_token_id is not None:
+                if logits_output.draft_vocab_tokens is not None:
+                    topk_index = logits_output.draft_vocab_tokens[topk_index]
+                elif self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
 
