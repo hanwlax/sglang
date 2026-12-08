@@ -1,0 +1,50 @@
+{
+  "scope": {
+    "host": "212",
+    "topology": "single",
+    "layers": 2,
+    "tp_per_role": 8,
+    "pp": 1,
+    "dtype": "CT INT8 / BF16 KV",
+    "nextn": false,
+    "radix": false
+  },
+  "comparison": {
+    "requests": 8,
+    "tp_ranks": 8,
+    "request_rank_pairs": 64,
+    "component_pairs": 768,
+    "valid_bytes_compared": 124579840,
+    "full_page_bytes_compared": 149946368,
+    "different_physical_page_maps": 64,
+    "index_scale_present": false,
+    "component_names": [
+      "layer0.index_k",
+      "layer0.kv_latent",
+      "layer0.rope_k",
+      "layer1.index_k",
+      "layer1.kv_latent",
+      "layer1.rope_k",
+      "layer2.index_k",
+      "layer2.kv_latent",
+      "layer2.rope_k",
+      "layer3.index_k",
+      "layer3.kv_latent",
+      "layer3.rope_k"
+    ],
+    "one_bit_negative_control_detected": true,
+    "failure_count": 0,
+    "failures": [],
+    "result": "passed"
+  },
+  "source_restored": {
+    "prefill.py": "a8157ede2ede0ff159705fa100fa691624cd4992eeecd7c933cd6771c8d2ce5f",
+    "decode.py": "9d221313ce478e6033cfdd2ad485064d9e00ed96f2b88e7c787fb5c269364f68"
+  },
+  "capture_root": "/home/hanwlax/workspace/progress/longcat2.0/logs/pd_transfer_content_20261124_205641/captures",
+  "normal_service_restored": true,
+  "service_state": "healthy and left running without capture probes",
+  "validated_on": "2026-11-24",
+  "source_baseline": "c0e9d9a0cc6b1a37e41677faf0c961fedc668af7",
+  "manager_sha256": "fd1229820eb25c37d18b67d8c13c6aaa55bbb8c32467eb6aeceea0cd26b48d25"
+}
