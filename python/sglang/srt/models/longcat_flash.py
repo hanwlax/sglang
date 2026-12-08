@@ -879,6 +879,20 @@ class LongcatFlashDecoderLayer(nn.Module):
         return hidden_states, prev_topk_indices
 
 
+def _load_longcat_lsa_library(setting, filename: str) -> None:
+    if setting is True:
+        import sgl_kernel_npu
+
+        library = Path(sgl_kernel_npu.__file__).resolve().parent / "lib" / filename
+        if not library.is_file():
+            raise FileNotFoundError(
+                f"{filename} is missing from the installed sgl-kernel-npu wheel. "
+                "Install an Ascend 950 wheel built with SGL_KERNEL_NPU_ENABLE_LONGCAT2=1."
+            )
+        setting = str(library)
+    torch.ops.load_library(setting)
+
+
 class LongcatFlashModel(nn.Module):
     fall_back_to_pt_during_load = False
 
@@ -947,7 +961,7 @@ class LongcatFlashModel(nn.Module):
         if lsa_v2_library:
             if not (_is_npu and self.reuse_npu_mla_inputs and get_parallel().attn_tp_size == 1):
                 raise ValueError("LongCat Lightning Indexer V2 requires local NPU MLA verify metadata")
-            torch.ops.load_library(lsa_v2_library)
+            _load_longcat_lsa_library(lsa_v2_library, "liblongcat_qli_v2_probe.so")
             self.npu_lsa_v2_sort_scores = getattr(config, "longcat_npu_lsa_v2_sort_scores", False)
         if exact_lsa_library:
             if not (lsa_v2_library and self.npu_lsa_v2_sort_scores and not self.npu_lsa_v2_rescore):
@@ -955,7 +969,7 @@ class LongcatFlashModel(nn.Module):
             self.npu_lsa_v2_exact_topk = getattr(config, "longcat_npu_lsa_v2_exact_topk", 1024)
             if self.npu_lsa_v2_exact_topk not in (1024, 1536):
                 raise ValueError("Exact LongCat LSA requires a 1024 or 1536 shortlist")
-            torch.ops.load_library(exact_lsa_library)
+            _load_longcat_lsa_library(exact_lsa_library, "liblongcat_lsa_v2_exact.so")
             self.npu_lsa_v2_device_metadata = getattr(config, "longcat_npu_lsa_v2_device_metadata", False)
             self.npu_lsa_v2_exact_restore = getattr(config, "longcat_npu_lsa_v2_exact_restore", False)
             if self.npu_lsa_v2_exact_restore and self.npu_lsa_v2_exact_topk != 1024:
