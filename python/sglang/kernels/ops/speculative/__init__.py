@@ -92,3 +92,12 @@ register_kernel(
 )
 
 __all__ = []
+
+register_kernel(
+    KernelSpec(
+        op="speculative.stage_draft_replay_inputs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.draft_replay_inputs:stage_draft_replay_inputs",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
