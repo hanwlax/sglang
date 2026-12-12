@@ -661,12 +661,12 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         self.moe_decode_stream = None
         if getattr(config, "parallel_moe_decode", False):
-            if not self.mlp.fixed_moe_routing:
-                raise ValueError("Concurrent LongCat MoE decode requires local fixed expert routing")
+            if not _is_npu:
+                raise ValueError("Concurrent LongCat MoE decode requires an NPU")
             self.moe_decode_stream = get_stream("longcat_moe_decode")
             cube_limit = getattr(config, "longcat_npu_moe_stream_cube_limit", None)
             if cube_limit is not None:
-                if not _is_npu or not isinstance(cube_limit, int) or cube_limit <= 0:
+                if not isinstance(cube_limit, int) or cube_limit <= 0:
                     raise ValueError("LongCat MoE stream limits require a positive NPU cube count")
                 torch.npu.set_stream_limit(self.moe_decode_stream, cube_limit, 2 * cube_limit)
 
@@ -761,16 +761,28 @@ class LongcatFlashDecoderLayer(nn.Module):
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
         moe_input = hidden_states.clone()
         moe_stream = self.moe_decode_stream
-        parallel_moe = moe_stream is not None and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
+        # Idle ranks must issue the same collectives in the same order as their
+        # peers. Keep the serial order across the group when any rank prefills.
+        parallel_moe = (
+            moe_stream is not None
+            and not get_is_extend_in_batch()
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
         )
         if parallel_moe:
             main_stream = torch.npu.current_stream()
             moe_stream.wait_stream(main_stream)
             moe_input.record_stream(moe_stream)
             with torch.npu.stream(moe_stream):
-                moe_output = self.mlp(moe_input, use_split_router=True)
+                # Dynamic routing must finish Top-K before dispatch on this stream.
+                # Only fixed routing can overlap the router with expert projection.
+                moe_output = self.mlp(
+                    moe_input,
+                    use_split_router=self.mlp.fixed_moe_routing,
+                    router_observer=router_observer,
+                )
         else:
             moe_output = self.mlp(moe_input, router_observer=router_observer)
             moe_hidden_states = self._finish_moe_branch(moe_output, forward_batch)
