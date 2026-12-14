@@ -226,6 +226,19 @@ class LongcatFlashModelNextN(nn.Module):
         self.npu_lsa_canonical_order = _is_npu and getattr(
             config, "longcat_npu_lsa_canonical_order", False
         )
+        self.exact_lsa_extend = _is_npu and getattr(
+            config, "longcat_npu_exact_lsa_extend", False
+        )
+        if self.exact_lsa_extend and not (
+            get_parallel().attn_tp_size == 1
+            and getattr(config, "longcat_npu_lsa_v2_exact_library", None)
+            and getattr(config, "longcat_npu_lsa_v2_exact_topk", 1024) == 1024
+            and getattr(config, "longcat_npu_lsa_v2_exact_restore", False)
+            and getattr(config, "longcat_npu_lsa_v2_device_metadata", False)
+        ):
+            raise ValueError(
+                "Draft Extend requires local Exact LSA with device metadata and fused restore"
+            )
         if _is_npu:
             config.index_share_for_mtp_iteration = getattr(
                 config,
@@ -305,6 +318,23 @@ class LongcatFlashModelNextN(nn.Module):
             )
             else None
         )
+        # Use the target's loaded Exact LSA operators for uniform draft batches.
+        # The metadata cache belongs to this forward, never to the target graph.
+        if (
+            self.exact_lsa_extend
+            and forward_batch.forward_mode.is_draft_extend_v2()
+            and 0 < forward_batch.batch_size <= 4
+            and 1 < (get_spec().speculative_num_draft_tokens or 0) <= 32
+            and hidden_states.shape[0]
+            == forward_batch.batch_size * get_spec().speculative_num_draft_tokens
+        ):
+            lsa_inputs = {
+                "lsa_canonical_order": self.npu_lsa_canonical_order,
+                "lsa_v2_sort_scores": True,
+                "lsa_v2_exact_topk": 1024,
+                "lsa_v2_exact_restore": True,
+                "lsa_v2_device_metadata": True,
+            }
         lsa_context = (
             get_forward().scoped(npu_mla_forward_inputs=lsa_inputs)
             if lsa_inputs is not None

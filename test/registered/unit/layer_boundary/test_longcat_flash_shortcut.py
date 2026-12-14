@@ -8,6 +8,7 @@ from sglang.srt.layers import layer_boundary as comm
 from sglang.srt.layers.layer_boundary.adapters import branch
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
+from sglang.srt.models import longcat_flash
 from sglang.srt.models.longcat_flash import LongcatFlashDecoderLayer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
@@ -44,9 +45,11 @@ class TestLongcatShortcut(CustomTestCase):
         )
         layer = LongcatFlashDecoderLayer.__new__(LongcatFlashDecoderLayer)
         nn.Module.__init__(layer)
+        layer.fuse_mla_mxfp8 = False
+        layer.moe_decode_stream = None
         batch = SimpleNamespace(residual_stream=ResidualStream())
         layer.attn_boundary = SimpleNamespace(
-            prepare=lambda h, fb: h, finish=lambda h, fb: h
+            prepare=lambda h, fb, *, quant_format: h, finish=lambda h, fb: h
         )
         moe_communicator.post_attention_layernorm = None
         dense_communicator.post_attention_layernorm = None
@@ -58,7 +61,11 @@ class TestLongcatShortcut(CustomTestCase):
             dense_communicator, declaration=comm.declare_ffn()
         )
         layer.self_attn = [lambda **kw: kw["hidden_states"]]
-        layer.mlp = nn.Identity()
+
+        def identity_moe(hidden_states, *, router_observer=None):
+            return (hidden_states, None) if longcat_flash._is_npu else hidden_states
+
+        layer.mlp = identity_moe
 
         def dense_branch(*args):
             stream = ResidualStream(torch.full((rows, 3), 11.0))

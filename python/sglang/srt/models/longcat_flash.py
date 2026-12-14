@@ -414,6 +414,20 @@ class LongcatFlashMoE(nn.Module):
             and self.zero_expert_num > 0
             and get_moe_a2a_backend().is_ascend_ops()
         )
+        # Identity outputs have already been accumulated before local dispatch.
+        # A negative ID excludes their zero-weight rows from the MXFP8 GMM.
+        self.skip_identity_gmm = (
+            _is_npu
+            and getattr(config, "longcat_npu_skip_identity_gmm", False)
+            and not self.fixed_moe_routing
+            and self.zero_expert_type == "identity"
+            and 0 < self.zero_expert_num < self.top_k
+            and get_moe_a2a_backend().is_none()
+            and isinstance(self.experts, FusedMoE)
+            and self.experts.moe_ep_size == self.experts.moe_tp_size == 1
+            and not getattr(self.experts, "_dwdp_bound", False)
+            and getattr(self.experts.quant_method, "requant_block_fp8", False)
+        )
         if self.use_mc2_copy_experts:
             self.experts.dispatcher.enable_mc2_copy_experts(self.zero_expert_num)
 
@@ -536,7 +550,14 @@ class LongcatFlashMoE(nn.Module):
             and (not self.use_mc2_copy_experts or get_is_extend_in_batch())
         ):
             zero_expert_kwargs = (
-                {"identity_mask_value": -1 if get_moe_a2a_backend().is_deepep() else 0}
+                {
+                    "identity_mask_value": (
+                        -1
+                        if get_moe_a2a_backend().is_deepep()
+                        or (self.skip_identity_gmm and num_tokens <= 64)
+                        else 0
+                    )
+                }
                 if _is_npu
                 else {}
             )
@@ -986,6 +1007,13 @@ class LongcatFlashModel(nn.Module):
             self.npu_lsa_v2_exact_restore = getattr(config, "longcat_npu_lsa_v2_exact_restore", False)
             if self.npu_lsa_v2_exact_restore and self.npu_lsa_v2_exact_topk != 1024:
                 raise ValueError("LongCat LSA fused restore requires 1024 history candidates")
+        self.exact_lsa_decode = getattr(config, "longcat_npu_exact_lsa_decode", False)
+        if self.exact_lsa_decode and not (
+            self.npu_lsa_v2_exact_restore and self.npu_lsa_v2_device_metadata
+        ):
+            raise ValueError(
+                "LongCat decode requires Exact LSA with device metadata and fused restore"
+            )
         calibration_dir = getattr(config, "longcat_router_calibration_dir", None)
         self.router_calibration_dir = Path(calibration_dir) if calibration_dir else None
         self.router_calibration = {}
@@ -1053,7 +1081,16 @@ class LongcatFlashModel(nn.Module):
                 "lsa_v2_diagnostics": self.npu_lsa_v2_diagnostics,
                 "lsa_canonical_order": self.npu_lsa_canonical_order,
             }
-            if self.reuse_npu_mla_inputs and forward_batch.forward_mode.is_target_verify()
+            if self.reuse_npu_mla_inputs
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or (
+                    self.exact_lsa_decode
+                    and forward_batch.forward_mode.is_decode()
+                    and 0 < forward_batch.batch_size <= 4
+                    and hidden_states.shape[0] == forward_batch.batch_size
+                )
+            )
             else None
         )
         with get_forward().scoped(npu_mla_forward_inputs=mla_inputs):

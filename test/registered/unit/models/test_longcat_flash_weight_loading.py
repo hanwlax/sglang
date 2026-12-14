@@ -17,6 +17,12 @@ from sglang.srt.models import longcat_flash, longcat_flash_nextn  # noqa: E402
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class _TargetLoader(SimpleNamespace):
+    _reference_compute_selection = (
+        longcat_flash.LongcatFlashForCausalLM._reference_compute_selection
+    )
+
+
 class TestLongcatFlashNpuWeightLoading(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -198,7 +204,7 @@ class TestLongcatFlashNpuWeightLoading(CustomTestCase):
         for param in params.values():
             param.weight_loader = longcat_flash.default_weight_loader
         post_names = []
-        model = SimpleNamespace(
+        model = _TargetLoader(
             config=SimpleNamespace(
                 num_layers=38, num_hidden_layers=12, n_routed_experts=1, q_lora_rank=2
             ),
@@ -258,7 +264,7 @@ class TestLongcatFlashNpuWeightLoading(CustomTestCase):
         name = "model.layers.37.input_layernorm.0.weight"
         param = torch.nn.Parameter(torch.zeros(1))
         param.weight_loader = longcat_flash.default_weight_loader
-        model = SimpleNamespace(
+        model = _TargetLoader(
             config=SimpleNamespace(num_hidden_layers=38, n_routed_experts=1),
             quant_config=None,
             use_ngram_embedding=False,
