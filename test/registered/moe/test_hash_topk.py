@@ -90,6 +90,27 @@ def test_hash_topk_remaps_per_rank_fused_shared_slots(monkeypatch, use_aiter):
     assert recorded["topk_ids"].tolist() == [[0, 65], [63, 127]]
 
 
+def test_npu_hash_topk_skips_cuda_jit(monkeypatch):
+    monkeypatch.setattr(hash_topk_module, "_is_npu", True)
+    monkeypatch.setattr(hash_topk_module, "_is_xpu", False)
+    with get_model().override(
+        shared_experts=SharedExpertsConfig(num_fused_shared_experts=0)
+    ):
+        router = HashTopK(topk=2, num_experts=4, vocab_size=2)
+    router.tid2eid.copy_(torch.tensor([[1, 2], [3, 0]], dtype=torch.int32))
+    with hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(True):
+        output = router(
+            hidden_states=torch.zeros(2, 4),
+            router_logits=torch.ones(2, 4),
+            input_ids=torch.tensor([1, 0]),
+            num_token_non_padded=torch.tensor(1),
+        )
+    assert output.topk_ids.tolist() == [[3, 0], [1, 2]]
+    torch.testing.assert_close(
+        output.topk_weights, torch.tensor([[0.5, 0.5], [0.0, 0.0]])
+    )
+
+
 def test_hash_topk_empty_output_keeps_per_rank_shared_slot(monkeypatch):
     monkeypatch.setattr(
         hash_topk_module, "has_per_rank_fused_shared_slots", lambda *_args: True

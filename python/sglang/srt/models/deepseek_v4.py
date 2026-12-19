@@ -1078,6 +1078,17 @@ class MqaAttentionBase(nn.Module):
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
         if (
+            fuse
+            and _is_npu
+            and self.is_dsv41
+            and fuse_wqa_wkv is None
+            and not envs.SGLANG_OPT_FUSE_WQA_WKV.is_set()
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+        ):
+            # Keep the fused default for floating and pre-fused projections.
+            fuse = not quant_config.requires_split_wqa_wkv(add_prefix("wqkv_a", prefix))
+        if (
             self.is_dsv41
             and get_lora().enable_lora
             and not get_lora().dsv41_lora_can_fuse_wqa_wkv

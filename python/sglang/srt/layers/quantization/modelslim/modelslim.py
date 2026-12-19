@@ -821,6 +821,13 @@ class ModelSlimConfig(QuantizationConfig):
             return ModelSlimFusedMoEMethod(self)
         return None
 
+    def requires_split_wqa_wkv(self, prefix: str) -> bool:
+        """Separate quantized projections need independent scales and offsets."""
+        parts = self._resolve_linear_quant_prefixes(prefix)
+        return (
+            len(parts) > 1 and self.quant_description[parts[0] + ".weight"] != "FLOAT"
+        )
+
     def get_linear_scheme(
         self, layer: torch.nn.Module, prefix: Optional[str] = None
     ) -> Optional[ModelSlimLinearScheme]:

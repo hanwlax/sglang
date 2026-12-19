@@ -3135,9 +3135,10 @@ class DeepseekV4AscendAttnBackend(
                     _dsv41_a3_compressor_kernel()
                 except ImportError as exc:
                     raise ImportError(
-                        "DeepSeek-V4.1 on Ascend A3 requires sgl-kernel-npu built "
-                        "with the ops_transformer bundle for CANN 9.2.0. "
-                        f"Failed to import an A3 operator: {exc}"
+                        "DeepSeek-V4.1 on Ascend A2/A3 requires the arch 2201 "
+                        "sgl-kernel-npu wheel with ops_transformer bundles. "
+                        "For A2 build with --third-party-soc ascend910b. "
+                        f"Failed to import an operator: {exc}"
                     ) from exc
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128

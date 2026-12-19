@@ -57,6 +57,7 @@ from sglang.srt.configs.load_config import (
 from sglang.srt.configs.model_config import (
     REQUANTIZATION_METHODS,
     ModelConfig,
+    is_deepseek_v4,
     is_qwen3_5_mtp_draft,
 )
 from sglang.srt.environ import envs
@@ -480,8 +481,18 @@ def _get_quant_config(
         )
         # Backend-only ModelSlim metadata has its per-layer descriptions in
         # quant_model_description.json rather than config.json.
-        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
-            hf_quant_config.keys() - {"quant_method"}
+        # ModelConfig selects the local ModelSlim sidecar first. Converted
+        # V4 checkpoints can still carry the source FP8 block layout in HF.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and (
+            not (hf_quant_config.keys() - {"quant_method"})
+            or (
+                hf_quant_config.get("quant_method") == "fp8"
+                and is_deepseek_v4(model_config.hf_config)
+                and not model_config.is_draft_model
+                and Path(
+                    model_config.model_path, "quant_model_description.json"
+                ).is_file()
+            )
         )
         if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping

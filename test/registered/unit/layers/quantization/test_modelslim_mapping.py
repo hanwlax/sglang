@@ -62,6 +62,18 @@ class TestModelSlimMapping(CustomTestCase):
                 mapped = get_quant_config(model, LoadConfig(), {}).quant_description
                 self.assertEqual(mapped[target], "W4A8_DYNAMIC")
                 self.assertEqual(mapped[draft], "W8A8_DYNAMIC")
+            # Converted V4.1 exports can retain the original FP8 HF metadata.
+            fp8 = {"quant_method": "fp8", "weight_block_size": [32, 32]}
+            model.hf_config = {
+                "model_type": "deepseek_v41",
+                "architectures": ["DeepseekV4ForCausalLM"],
+                "quantization_config": fp8,
+            }
+            mapped = get_quant_config(model, LoadConfig(), {}).quant_description
+            self.assertEqual(mapped[target], "W4A8_DYNAMIC")
+            self.assertNotIn("weight_block_size", mapped)
+            self.assertNotIn("hf_config", fp8)
+
             model.hf_config = {"architectures": ["OtherModel"]}
             other = get_quant_config(model, LoadConfig(), {}).quant_description
             self.assertIn(raw, other)
@@ -80,6 +92,15 @@ class TestModelSlimMapping(CustomTestCase):
             )
 
         split = desc(("wq_a", "wkv"))
+        fused = prefix + "wqkv_a"
+        self.assertTrue(split.requires_split_wqa_wkv(fused))
+        self.assertFalse(desc(("wqkv_a",)).requires_split_wqa_wkv(fused))
+        floating = ModelSlimConfig(
+            {prefix + part + ".weight": "FLOAT" for part in ("wq_a", "wkv")}
+        )
+        self.assertFalse(floating.requires_split_wqa_wkv(fused))
+        with self.assertRaisesRegex(ValueError, "Missing ModelSlim"):
+            desc(("wq_a",)).requires_split_wqa_wkv(fused)
         for part in ("wq_a", "wkv"):
             self.assertEqual(
                 self.make_linear(split, prefix + part).weight.dtype, torch.int8
