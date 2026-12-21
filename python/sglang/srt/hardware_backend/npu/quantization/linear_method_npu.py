@@ -351,9 +351,7 @@ def npu_w8a8_mxfp8_linear(
     backend on NPU (see ``fp8_utils._dispatch_auto_backend``).
 
     The loading path requantizes block-FP8 weights into the Ascend 950 MXFP8 layout;
-    activations are quantized per call. ``block_size`` is retained for the shared
-    block-FP8 backend interface and ``input_scale`` is unused because activation
-    scales are always dynamic here.
+    activations may arrive with paired MX scales from a fused norm or SwiGLU.
     """
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(
@@ -361,16 +359,21 @@ def npu_w8a8_mxfp8_linear(
         )
 
     original_dtype = input.dtype
-    if original_dtype not in (torch.float16, torch.bfloat16):
-        input = input.to(torch.bfloat16)
-        original_dtype = torch.bfloat16
-
     orig_shape = input.shape
-    input_2d = input.view(-1, orig_shape[-1]).contiguous()
-
-    x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
-        input_2d, dst_type=torch.float8_e4m3fn
-    )
+    if original_dtype == torch.float8_e4m3fn and input_scale is not None:
+        x_fp8 = input.reshape(-1, orig_shape[-1]).contiguous()
+        x_scale = input_scale.reshape(x_fp8.shape[0], -1, 2)
+        if x_scale.dtype == torch.uint8:
+            x_scale = x_scale.view(_get_float8_e8m0fnu_dtype())
+        original_dtype = torch.bfloat16
+    else:
+        if original_dtype not in (torch.float16, torch.bfloat16):
+            input = input.to(torch.bfloat16)
+            original_dtype = torch.bfloat16
+        input_2d = input.view(-1, orig_shape[-1]).contiguous()
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
+            input_2d, dst_type=torch.float8_e4m3fn
+        )
     quant_bias = (
         bias.to(torch.float32)
         if bias is not None and bias.dtype != torch.float32
