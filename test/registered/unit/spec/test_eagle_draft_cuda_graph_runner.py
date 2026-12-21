@@ -199,6 +199,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         )
         runner.capture_bs = [1, CAPTURE_BS]
         runner.captured_req_width = 1
+        runner.use_fused_draft_inputs = False
         runner.speculative_num_steps = NUM_STEPS
         runner.seq_len_fill_value = SEQ_LEN_FILL_VALUE
         runner.require_mlp_tp_gather = False
