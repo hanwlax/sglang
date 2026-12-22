@@ -1,6 +1,8 @@
 # DeepSeek V4.1 Flash 1214 on two Atlas A2 hosts
 
-Experimental text-only smoke test for two hosts with eight 910B devices each.
+The target is a streaming coding agent on two hosts with eight 910B devices
+each. Steps 1–3 isolate startup issues. Continue to step 4 for the actual
+agent workload, including prefix reuse and tool-result turns.
 Run **SGLang directly from the checkout via PYTHONPATH** on both hosts.
 Only the native kernel and DeepEP packages require a build. Use matching
 Linux images with CANN 9.2.0, compatible drivers, Python, PyTorch, torch_npu,
@@ -166,3 +168,77 @@ Check prefill and decode, finite scores, absence of loops and the answer
 before enabling graphs, Radix, longer contexts or speculation one at a time.
 On a device exception such as 507035, stop retrying and retain the rank,
 device, operator, PID and logs for diagnosis.
+
+## 4. Validate the agent workload
+
+Use the same source, native packages, device allocation, model and network
+variables as above. The [launcher](launch_agent.sh) adds the V4.1 reasoning
+and tool-call parsers, cache usage reporting and metrics. Choose one stage
+per run on both hosts. Stop the previous service normally before switching
+stages. Each restart loses cached prefixes. Keep both requests of a trial
+on one running server.
+
+| Stage | Radix | Decode graph | DSpark | What to compare |
+| --- | --- | --- | --- | --- |
+| eager | off | off | off | Correct tool calls and follow-up output without reuse |
+| radix | on | off | off | Cached prompt tokens and time to first streamed output on follow-up |
+| graph | on | BS 1, 2, 4, 8 | off | Actual decode replay, output correctness, per-token latency and free cache capacity |
+| dspark | on | BS 1, 2, 4, 8 | static | Draft acceptance, tool correctness and end-to-end time versus graph |
+
+Leave prefill graphs disabled. The V4.1 low-ratio C1/C2 path on arch22
+returns false in `_supports_dsv4_prefill_graph_capture`. Verify decode graph
+capture **and replay** in runtime logs or a trace. DSpark uses the same
+checkpoint for draft weights and requires compatible draft tensors. The
+settings of six draft tokens and block size five are a starting point
+adapted from the A3 recipe. No A2 performance or compatibility is implied.
+
+```bash
+cd "$SGLANG_SRC"
+# Both hosts, with the corresponding NODE_RANK in each shell
+export CONTEXT_LENGTH=8192
+bash test/manual/ascend/dsv41_a2/launch_agent.sh radix
+```
+
+Use `HOST_UVA=1` only after the host-UVA preflight. Try `graph` after
+`radix`, then `dspark` after `graph`. Increase CONTEXT_LENGTH separately to
+32768, 65536 and 131072 as the checkpoint and measured memory budget permit.
+Test actual long histories at each size. A larger configured limit alone
+does not test long-context behavior.
+
+### Run a streaming tool round trip on rank 0
+
+In another shell in the SGLang checkout, run the standard-library probe.
+The client sends the same tool schema and stable history, reassembles streamed
+tool arguments and returns a fresh synthetic build ID using the tool call ID.
+It checks that the final answer contains exactly that ID. No real tool runs.
+
+```bash
+cd "$HOME/dsv41-a2/sglang"
+python3 test/manual/ascend/dsv41_a2/agent_probe.py --rank 0
+python3 test/manual/ascend/dsv41_a2/agent_probe.py --rank 1
+curl -fsS http://127.0.0.1:8001/metrics | grep -E 'spec_accept|cache_hit|time_to_first_token'
+```
+
+For the eager control only, pass `--allow-miss`. Each invocation creates a
+fresh trial. `--lines` increases the repeated project notes. Read the actual
+prompt token count and leave room for both replies. The first-delta timer
+includes reasoning or tool fragments. It measures client-visible streaming
+latency and can differ from server TTFT. At least one cached 128-token page
+on the second request is a minimal smoke check. For a long, stable prefix
+expect reuse to grow with its length. Investigate low reuse, evictions,
+changed templates and unexpected routing even if the smoke check passes.
+
+For attention DP2, route a session consistently with the HTTP header
+`X-Data-Parallel-Rank: 0` or `1`. These are logical DP ranks. Spread different
+sessions across the available ranks. Preserve the system prompt, tool order,
+message serialization and prior tool call IDs. Keep timestamps and changing
+state out of the shared prefix. If the agent cannot set this header, implement
+session affinity in its gateway and verify cache hits on the real client.
+
+Before choosing a deployment, replay representative multi-turn agent traces
+including long tool output, streaming, back-to-back calls, concurrent sessions
+and recovery after eviction. Compare task success, malformed or repeated calls,
+cached tokens relative to the reusable prefix, p50/p95 follow-up TTFT, TPOT,
+full task latency and memory pressure. Keep DSpark only if correct tool
+behavior and task latency hold up against the graph-only baseline. The local
+probe does not establish those production results.
