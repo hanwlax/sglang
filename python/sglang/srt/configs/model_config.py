@@ -406,6 +406,7 @@ def is_dspark_draft(config) -> bool:
     return _hf_arch(config) in (
         "DSparkDraftModel",
         "DSparkMiniMaxDraftModel",
+        "K3DSparkModel",
         "LingV3ForCausalLMDSparkMLA",
     )
 
@@ -1415,6 +1416,15 @@ class ModelConfig:
             from sglang.srt.speculative.dspark_components.dspark_config import (
                 resolve_namespaced_dspark_draft_config,
             )
+
+            if _hf_arch(self.hf_config) == "K3DSparkModel":
+                # The standalone BF16 draft does not inherit ModelSlim from K3.
+                if (
+                    self.is_draft_quantization_explicit
+                    and self.quantization is not None
+                ):
+                    raise ValueError("K3 DSpark requires unquantized draft weights")
+                self.quantization = None
 
             projected = resolve_namespaced_dspark_draft_config(self.hf_config)
             if projected is not None:

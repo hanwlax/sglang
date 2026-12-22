@@ -3685,6 +3685,7 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.dspark_capture_raw_prefix = False
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -3978,11 +3979,10 @@ class KimiK3LinearModel(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        """Stream value after `layer_idx` on the bank path: the pre-norm
-        mixture its next consumer would compute (next layer's attention side;
-        output side for the last layer). The standard path captures at the
-        next input instead."""
+        """Capture the layer output before or after the next AttnRes read."""
         hidden_states = residual_batch.snapshot(hidden_states, forward_batch)
+        if self.dspark_capture_raw_prefix:
+            return hidden_states
         if layer_idx + 1 < self.end_layer:
             next_layer = self.layers[layer_idx + 1]
             score_proj = next_layer.self_attention_res_proj
@@ -4118,6 +4118,11 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
         self.capture_aux_hidden_states = True
         self.model.dspark_layers_to_capture = list(layer_ids)
+        self.model.dspark_capture_raw_prefix = False
+
+    def set_dspark_raw_prefix_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.set_dspark_layers_to_capture(layer_ids)
+        self.model.dspark_capture_raw_prefix = True
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         # DFLASH target_layer_ids name layer outputs, which is what the DSPARK
@@ -4671,7 +4676,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
         self._skip_vision = config.language_only or config.language_model_only
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
-            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(
+                config.vision_config,
+                has_rotation=(
+                    isinstance(quant_config, ModelSlimConfig)
+                    and quant_config.quarot_rotation_file is not None
+                ),
+            )
         else:
             self.vision_tower = None
             self.mm_projector = None
@@ -4817,6 +4828,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 "DSPARK layer capture is not available in encoder-only mode"
             )
         self.language_model.set_dspark_layers_to_capture(layer_ids)
+
+    def set_dspark_raw_prefix_layers_to_capture(self, layer_ids: list[int]) -> None:
+        if self.language_model is None:
+            raise ValueError("K3 DSpark requires the language model")
+        self.language_model.set_dspark_raw_prefix_layers_to_capture(layer_ids)
 
     def get_aux_hidden_states_width(self) -> int:
         if self.language_model is None:
@@ -5108,6 +5124,19 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
         return hidden_states
 
+    def begin_full_weight_load(self) -> None:
+        self._loaded_vision_rotation = False
+
+    def validate_loaded_weights(self) -> None:
+        if (
+            not self._skip_vision
+            and self.mm_projector.rot_proj is not None
+            and not self._loaded_vision_rotation
+        ):
+            raise ValueError(
+                "K3 QuaRot checkpoint is missing mm_projector.rot_proj.weight"
+            )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         mapper = getattr(self, "hf_to_sglang_mapper", None)
         if mapper is not None:
@@ -5132,6 +5161,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    if name == "mm_projector.rot_proj.weight":
+                        self._loaded_vision_rotation = True
                     continue
                 yield name.replace("language_model.", ""), loaded_weight
 

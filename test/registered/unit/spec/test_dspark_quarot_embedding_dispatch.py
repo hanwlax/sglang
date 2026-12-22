@@ -59,9 +59,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             uses_own_vocab_modules=own_vocab,
         )
         if config_state != "absent":
-            draft_model._glm_dspark_quarot_config = (
-                object() if config_state == "active" else None
-            )
+            draft_model.load_checkpoint_vocab = config_state == "active"
         target_model = SimpleNamespace(
             get_input_embeddings=Mock(return_value=target_embedding)
         )
@@ -108,7 +106,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 model.embed_tokens = nn.Embedding(8, 4)
                 with torch.no_grad():
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
-                model._glm_dspark_quarot_config = object()
+                model.load_checkpoint_vocab = True
                 capture = _CaptureLayer()
                 model.layers = nn.ModuleList([capture])
                 forwarded = []

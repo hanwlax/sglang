@@ -656,6 +656,11 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             attn_type=attn_type,
             sliding_window_size=sliding_window_size,
         )
+        if _is_npu and getattr(config, "model_type", None) == "k3_dspark":
+            # Use the same latent and RoPE layout as write_context_kv, even
+            # when the target uses fused MLA preprocessing.
+            self.attn_mqa.disable_mla_preprocess = True
+            self._disable_npu_fused_split_qk_norm = True
         if self.q_lora_rank is not None:
             # SpecForge stores the two halves of the fused down projection.
             self.fused_qkv_a_proj_with_mqa.weight.weight_loader = (

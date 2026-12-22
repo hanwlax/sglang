@@ -539,6 +539,7 @@ class AscendAttnBackend(AttentionBackend):
         )
         self.use_paged_mtp = (
             get_bool_env_var("ASCEND_USE_PAGED_MTP", "False")
+            and not self.use_mla
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dspark()
         )
@@ -2707,7 +2708,11 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if is_mla_preprocess_enabled() and self.use_mla:
+        if (
+            is_mla_preprocess_enabled()
+            and self.use_mla
+            and not getattr(layer, "disable_mla_preprocess", False)
+        ):
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
             if topk_indices is None:
@@ -4082,6 +4087,9 @@ class AscendAttnBackend(AttentionBackend):
                         )
 
             num_query_heads = q_nope.shape[1]
+            # MLA draft tokens can attend to their entire block. Target
+            # verification remains causal, including in the V2 BNSD path.
+            causal = layer.attn_type != AttentionType.ENCODER_ONLY
             if self.use_fias_v2_bsnd:
                 # The existing paged MLA cache is [block, KV_N, page, D].
                 # V2 consumes it with BNSD queries; keep the cache unchanged.
@@ -4147,8 +4155,8 @@ class AscendAttnBackend(AttentionBackend):
                         softmax_scale=layer.scaling,
                         block_table=block_table,
                         block_size=self.page_size,
-                        sparse_mode=3,
-                        atten_mask=self.mtp_mask,
+                        sparse_mode=3 if causal else 0,
+                        atten_mask=self.mtp_mask if causal else None,
                         actual_seq_qlen=(
                             None
                             if modelslim_kv_scheme is not None
@@ -4156,7 +4164,7 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         actual_seq_kvlen=actual_seq_lengths_kv,
                         pre_tokens=FULL_ATTENTION_WINDOW,
-                        next_tokens=0,
+                        next_tokens=0 if causal else FULL_ATTENTION_WINDOW,
                         **quant_kwargs,
                     )
                     attn_output = (
@@ -4178,8 +4186,8 @@ class AscendAttnBackend(AttentionBackend):
                     softmax_scale=layer.scaling,
                     block_table=block_table,
                     block_size=self.page_size,
-                    sparse_mode=3,
-                    atten_mask=self.mtp_mask,
+                    sparse_mode=3 if causal else 0,
+                    atten_mask=self.mtp_mask if causal else None,
                     actual_seq_qlen=actual_seq_lengths,
                     actual_seq_kvlen=actual_seq_lengths_kv,
                     out_dtype=modelslim_kv_scheme.compute_dtype,
@@ -4646,7 +4654,11 @@ class AscendAttnBackend(AttentionBackend):
         **kwargs,
     ):
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
-        if is_mla_preprocess_enabled() and self.use_mla:
+        if (
+            is_mla_preprocess_enabled()
+            and self.use_mla
+            and not getattr(layer, "disable_mla_preprocess", False)
+        ):
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
             if topk_indices is None:

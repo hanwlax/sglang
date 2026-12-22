@@ -562,8 +562,7 @@ class DraftBlockProposer:
             self.draft_model.embed_tokens
             if (
                 not self.sample_from_anchor
-                or getattr(self.draft_model, "_glm_dspark_quarot_config", None)
-                is not None
+                or getattr(self.draft_model, "load_checkpoint_vocab", False)
             )
             else target_model.get_input_embeddings()
         )

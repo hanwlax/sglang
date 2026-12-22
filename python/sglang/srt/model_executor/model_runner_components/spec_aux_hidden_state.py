@@ -48,6 +48,7 @@ class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     draft_kv_num_layers: Optional[int] = None
     # Route the DFLASH-family capture to the model's DSPARK hook when it has one.
     is_dspark: bool = False
+    dspark_capture_raw_prefix: bool = False
 
 
 def resolve_spec_aux_hidden_state_config(
@@ -283,6 +284,17 @@ def _resolve_dflash_aux_hidden_state(
                     "DSPARK requires markov_rank > 0 in the draft config, "
                     f"got markov_rank={dspark_draft_config.markov_rank}."
                 )
+            draft = draft_model_config.hf_config
+            if getattr(draft, "model_type", None) == "k3_dspark":
+                if (
+                    draft.target_num_hidden_layers != target_num_layers
+                    or draft.vocab_size != model_config.hf_text_config.vocab_size
+                    or not dspark_draft_config.target_layer_ids
+                ):
+                    raise ValueError(
+                        "K3 DSpark draft and target configurations are incompatible"
+                    )
+                config.dspark_capture_raw_prefix = True
             if dspark_draft_config.target_layer_ids is not None:
                 target_layer_ids = list(dspark_draft_config.target_layer_ids)
                 # Dense DSpark drafts build num_hidden_layers stages instead.

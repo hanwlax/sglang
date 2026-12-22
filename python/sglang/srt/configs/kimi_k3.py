@@ -142,3 +142,37 @@ class KimiK31Config(KimiK3Config):
         if self.text_config.dsa_config is not None:
             for key in _KIMI_K3_DSA_TOP_LEVEL_CONFIG_KEYS:
                 setattr(self, key, getattr(self.text_config, key))
+
+
+class KimiK3DSparkConfig(PretrainedConfig):
+    """TorchSpec's K3 MLA draft uses layer outputs before the AttnRes read."""
+
+    model_type = "k3_dspark"
+
+    def __init__(
+        self,
+        num_target_layers=None,
+        target_num_hidden_layers=None,
+        target_layer_ids=None,
+        dflash_config=None,
+        full_attention_causal=False,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.num_target_layers = num_target_layers
+        self.target_num_hidden_layers = target_num_hidden_layers
+        self.target_layer_ids = target_layer_ids
+        if target_layer_ids is not None and (
+            len(target_layer_ids) != num_target_layers
+            or sorted(set(target_layer_ids)) != target_layer_ids
+        ):
+            raise ValueError(
+                "K3 DSpark requires num_target_layers ordered, distinct layer IDs"
+            )
+        # TorchSpec counts captured features. DFlash uses the same field for
+        # the depth of the target against which it bounds-checks the IDs.
+        self.dflash_config = dict(dflash_config or {})
+        self.dflash_config["num_target_layers"] = target_num_hidden_layers
+        self.dflash_config["attention_mode"] = "mla"
+        self.full_attention_causal = full_attention_causal
+        self.is_causal = self.dflash_config.get("causal", full_attention_causal)

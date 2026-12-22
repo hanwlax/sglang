@@ -559,6 +559,15 @@ class ModelSlimConfig(QuantizationConfig):
 
         return list(dict.fromkeys(candidates))
 
+    @property
+    def quarot_rotation_file(self) -> Optional[str]:
+        return (
+            self.quant_description.get("optional", {})
+            .get("quarot", {})
+            .get("rotation_map", {})
+            .get("global_rotation")
+        )
+
     def _resolve_quant_prefix(self, prefix: str) -> str:
         """Find a layer name whose .weight entry exists in quant_description.
 

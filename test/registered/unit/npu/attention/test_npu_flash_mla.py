@@ -171,6 +171,56 @@ def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):
     assert metadata.seq_lens_cpu_list is None
 
 
+@pytest.mark.parametrize("causal", [True, False])
+def test_fia_v2_mla_block_visibility(backend, causal):
+    """Only a draft block may read future rows of the same block."""
+    backend.use_flash_mla = False
+    backend.use_fias_v2_bsnd = True
+    backend.mtp_mask = torch.ones(8, 8, dtype=torch.bool).triu(1)
+    backend.forward_metadata = SimpleNamespace(
+        block_tables=torch.zeros(1, 1, dtype=torch.int32), seq_lens_cpu_list=[8]
+    )
+    backend.token_to_kv_pool.get_kv_buffer = lambda _: (
+        torch.zeros(1, 128, 512),
+        torch.zeros(1, 128, 64),
+    )
+    batch = make_batch(ForwardMode.TARGET_VERIFY, [8])
+    batch.global_num_token_non_padded_cpu = 8
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=2,
+        tp_k_head_num=1,
+        tp_v_head_num=1,
+        v_head_dim=512,
+        scaling=1.0,
+        attn_type=mod.AttentionType.DECODER
+        if causal
+        else mod.AttentionType.ENCODER_ONLY,
+    )
+
+    def fia(query, key, value, *, sparse_mode, atten_mask, next_tokens, **kwargs):
+        assert sparse_mode == (3 if causal else 0)
+        assert atten_mask is (backend.mtp_mask if causal else None)
+        assert next_tokens == (0 if causal else mod.FULL_ATTENTION_WINDOW)
+        return query, None
+
+    q = torch.randn(8, 2, 512)
+    with (
+        patch.object(mod, "is_fia_nz", return_value=False),
+        patch.object(mod, "fused_infer_attention_score_v2", fia, create=True),
+    ):
+        output = backend.forward_mtp(
+            q,
+            None,
+            None,
+            layer,
+            batch,
+            save_kv_cache=False,
+            q_rope=torch.randn(8, 2, 64),
+        )
+    torch.testing.assert_close(output, q.flatten(1))
+
+
 def test_target_verify_dispatches_to_flash_mla_and_zeroes_padding(backend):
     mode = ForwardMode.TARGET_VERIFY
     batch = make_batch(mode, [125, 0])

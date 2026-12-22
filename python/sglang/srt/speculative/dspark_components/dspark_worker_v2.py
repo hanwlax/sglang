@@ -268,6 +268,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         quarot_scope = nullcontext()
         quarot_config = None
         apply_quarot_to_draft = envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
+        draft_config = self.model_runner.spec_aux_config.draft_model_config
+        k3_mla = (
+            getattr(getattr(draft_config, "hf_config", None), "model_type", None)
+            == "k3_dspark"
+        )
         if apply_quarot_to_draft and not _is_npu:
             logger.warning_once(
                 "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
@@ -278,34 +283,35 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
                 "applied because the QuaRot adapter supports dense drafts only."
             )
-        elif apply_quarot_to_draft:
+        elif apply_quarot_to_draft or (_is_npu and k3_mla):
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                build_glm_dspark_quarot_config,
-                glm_dspark_quarot_scope,
-                validate_glm_dspark_quarot_draft_loader,
+                build_dspark_quarot_config,
+                dspark_quarot_scope,
+                validate_dspark_quarot_draft_loader,
             )
 
-            quarot_config = build_glm_dspark_quarot_config(
+            quarot_config = build_dspark_quarot_config(
                 device=self.device,
                 enabled=apply_quarot_to_draft,
                 target_model_config=target_worker.model_runner.model_config,
                 target_model=target_worker.model_runner.model,
+                k3_mla=k3_mla,
             )
-            if quarot_config is None:
+            if quarot_config is None and not k3_mla:
                 logger.warning_once(
                     "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
                     "applied because the target is not a supported GLM DSA "
                     "ModelSlim model."
                 )
-            else:
-                validate_glm_dspark_quarot_draft_loader(
+            elif quarot_config is not None:
+                validate_dspark_quarot_draft_loader(
                     load_format=(
                         server_args.speculative_draft_load_format
                         or server_args.load_format
                     ),
                     weight_cache_mode=server_args.weight_cache_mode,
                 )
-            quarot_scope = glm_dspark_quarot_scope(quarot_config)
+            quarot_scope = dspark_quarot_scope(quarot_config)
 
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
@@ -332,11 +338,11 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                log_glm_dspark_quarot_runtime_status,
+                log_dspark_quarot_runtime_status,
             )
 
-            log_glm_dspark_quarot_runtime_status(
-                requested=apply_quarot_to_draft,
+            log_dspark_quarot_runtime_status(
+                requested=apply_quarot_to_draft or quarot_config is not None,
                 draft_model=self.draft_model,
             )
 

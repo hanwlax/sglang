@@ -1,4 +1,4 @@
-"""Opt-in GLM DSpark correction for unrotated draft weights on NPU.
+"""DSpark correction for unrotated draft weights on NPU.
 
 The configuration lives only around one draft construction. FC conversion is a
 load-time candidate, not an exact inverse for a non-orthogonal stored Q.
@@ -23,23 +23,23 @@ _DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS = frozenset(
 
 
 @dataclass(frozen=True)
-class GlmDSparkQuaRotConfig:
+class DSparkQuaRotConfig:
     rotation_path: str
     hidden_size: int
     target_model_path: str
 
 
-_config: ContextVar[Optional[GlmDSparkQuaRotConfig]] = ContextVar(
-    "glm_dspark_quarot_config", default=None
+_config: ContextVar[Optional[DSparkQuaRotConfig]] = ContextVar(
+    "dspark_quarot_config", default=None
 )
 
 
-def get_glm_dspark_quarot_config() -> Optional[GlmDSparkQuaRotConfig]:
+def get_dspark_quarot_config() -> Optional[DSparkQuaRotConfig]:
     return _config.get()
 
 
 @contextmanager
-def glm_dspark_quarot_scope(config: Optional[GlmDSparkQuaRotConfig]):
+def dspark_quarot_scope(config: Optional[DSparkQuaRotConfig]):
     token = _config.set(config)
     try:
         yield
@@ -47,7 +47,7 @@ def glm_dspark_quarot_scope(config: Optional[GlmDSparkQuaRotConfig]):
         _config.reset(token)
 
 
-def validate_glm_dspark_quarot_draft_loader(
+def validate_dspark_quarot_draft_loader(
     *, load_format, weight_cache_mode: str = "off"
 ) -> None:
     """Reject draft loaders that can bypass the required FC conversion.
@@ -59,7 +59,7 @@ def validate_glm_dspark_quarot_draft_loader(
     """
     if weight_cache_mode != "off":
         raise ValueError(
-            "GLM DSpark QuaRot correction does not support --weight-cache-mode="
+            "DSpark QuaRot correction does not support --weight-cache-mode="
             f"{weight_cache_mode!r}: the IPC draft loader bypasses "
             "DSparkDraftMixin.load_weights()."
         )
@@ -69,14 +69,14 @@ def validate_glm_dspark_quarot_draft_loader(
     if normalized not in _DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS:
         supported = ", ".join(sorted(_DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS))
         raise ValueError(
-            "GLM DSpark QuaRot correction requires a draft load format that "
+            "DSpark QuaRot correction requires a draft load format that "
             "calls DSparkDraftMixin.load_weights() so the FC can be folded; "
             f"got {normalized!r}. Supported formats: {supported}."
         )
 
 
-def log_glm_dspark_quarot_runtime_status(*, requested: bool, draft_model) -> None:
-    config = getattr(draft_model, "_glm_dspark_quarot_config", None)
+def log_dspark_quarot_runtime_status(*, requested: bool, draft_model) -> None:
+    config = getattr(draft_model, "_dspark_quarot_config", None)
     enabled = config is not None
     owns_vocab = bool(getattr(draft_model, "uses_own_vocab_modules", False))
     local_embedding = (
@@ -88,7 +88,7 @@ def log_glm_dspark_quarot_runtime_status(*, requested: bool, draft_model) -> Non
         enabled and owns_vocab and getattr(draft_model, "lm_head", None) is not None
     )
     logger.info(
-        "GLM DSpark QuaRot runtime: requested=%s enabled=%s q_path=%s "
+        "DSpark QuaRot runtime: requested=%s enabled=%s q_path=%s "
         "draft_local_embedding=%s draft_local_lm_head=%s",
         requested,
         enabled,
@@ -98,20 +98,19 @@ def log_glm_dspark_quarot_runtime_status(*, requested: bool, draft_model) -> Non
     )
 
 
-def build_glm_dspark_quarot_config(
-    *, device, enabled, target_model_config, target_model
-) -> Optional[GlmDSparkQuaRotConfig]:
+def build_dspark_quarot_config(
+    *, device, enabled, target_model_config, target_model, k3_mla=False
+) -> Optional[DSparkQuaRotConfig]:
     """Read metadata only after matching the enabled target-specific path.
 
-    ``enabled`` declares that the dense draft checkpoint is unrotated and needs
-    correction for this target. Target metadata alone cannot establish the
-    draft's coordinate convention.
+    GLM drafts opt in via ``enabled``. The K3 MLA draft is known to use
+    the original basis and only needs correction for a rotated target.
     """
-    if not enabled or str(device).split(":", 1)[0] != "npu":
+    if not (enabled or k3_mla) or str(device).split(":", 1)[0] != "npu":
         return None
     hf_config = getattr(target_model_config, "hf_text_config", None)
     architectures = getattr(hf_config, "architectures", None)
-    if (
+    if not k3_mla and (
         not isinstance(architectures, (list, tuple))
         or "GlmMoeDsaForCausalLM" not in architectures
     ):
@@ -121,27 +120,32 @@ def build_glm_dspark_quarot_config(
     if not callable(get_name) or get_name() != "modelslim":
         return None
     description = getattr(quant_config, "quant_description", None)
-    if not isinstance(description, dict) or description.get("is_rot_used") is not True:
-        raise ValueError(
-            "GLM DSpark QuaRot correction requires a ModelSlim QuaRot target"
-        )
+    if k3_mla:
+        # K3 exports a rotation map without the GLM is_rot_used flag.
+        if not isinstance(description, dict):
+            raise ValueError("K3 DSpark requires a ModelSlim quantization description")
+        if "quarot" not in description.get("optional", {}):
+            return None
+    elif (
+        not isinstance(description, dict) or description.get("is_rot_used") is not True
+    ):
+        raise ValueError("DSpark QuaRot correction requires a ModelSlim QuaRot target")
     try:
         relative_path = description["optional"]["quarot"]["rotation_map"][
             "global_rotation"
         ]
     except (KeyError, TypeError) as exc:
-        raise ValueError(
-            "GLM DSpark target has no QuaRot global_rotation path"
-        ) from exc
+        raise ValueError("DSpark target has no QuaRot global_rotation path") from exc
     if (
         not isinstance(relative_path, str)
         or not relative_path
         or Path(relative_path).is_absolute()
+        or ".." in Path(relative_path).parts
     ):
         raise ValueError("QuaRot global_rotation must be a relative target file path")
     width = getattr(hf_config, "hidden_size", None)
     if type(width) is not int or width <= 0:
-        raise ValueError("GLM DSpark target hidden_size must be a positive integer")
+        raise ValueError("DSpark target hidden_size must be a positive integer")
     target_path = Path(target_model_config.model_path).resolve(strict=True)
     rotation_path = (target_path / relative_path).resolve(strict=True)
     # get_slice reads the header, not the full matrix during draft construction.
@@ -152,13 +156,11 @@ def build_glm_dspark_quarot_config(
             raise ValueError(
                 f"QuaRot global_rotation must have shape [{width}, {width}]: {rotation_path}"
             )
-    return GlmDSparkQuaRotConfig(str(rotation_path), width, str(target_path))
+    return DSparkQuaRotConfig(str(rotation_path), width, str(target_path))
 
 
 @torch.no_grad()
-def fold_glm_dspark_fc(
-    weight: torch.Tensor, config: GlmDSparkQuaRotConfig
-) -> torch.Tensor:
+def fold_dspark_fc(weight: torch.Tensor, config: DSparkQuaRotConfig) -> torch.Tensor:
     """Return fresh CPU FC blocks F_i @ Q in the original weight dtype.
 
     This never transforms an existing model Parameter in place, rescales Q,
@@ -175,13 +177,11 @@ def fold_glm_dspark_fc(
         or weight.shape[1] % width
         or not weight.is_floating_point()
     ):
-        raise ValueError(
-            "GLM DSpark FC must be floating [hidden_size, K * hidden_size]"
-        )
+        raise ValueError("DSpark FC must be floating [hidden_size, K * hidden_size]")
 
     started = time.monotonic()
     logger.info(
-        "GLM DSpark QuaRot correction: folding original-coordinate FC %s "
+        "DSpark QuaRot correction: folding original-coordinate FC %s "
         "with Q=%s from target=%s "
         "on CPU in FP32, storing %s; no inverse or scale correction",
         tuple(weight.shape),
@@ -214,14 +214,14 @@ def fold_glm_dspark_fc(
                 .to(device="cpu", dtype=torch.float32)
             )
             if not torch.isfinite(source).all():
-                raise ValueError("GLM DSpark FC contains non-finite FP32 values")
+                raise ValueError("DSpark FC contains non-finite FP32 values")
             converted = (source @ q).to(dtype=weight.dtype)
             if not torch.isfinite(converted).all():
-                raise ValueError("GLM DSpark converted FC contains non-finite values")
+                raise ValueError("DSpark converted FC contains non-finite values")
             folded[row : row + 128, start : start + width].copy_(converted)
     del source, converted, q
     logger.info(
-        "GLM DSpark FC load-time Q folding finished in %.3f seconds",
+        "DSpark FC load-time Q folding finished in %.3f seconds",
         time.monotonic() - started,
     )
     return folded
